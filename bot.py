@@ -359,6 +359,16 @@ def _compute_download_timeout_seconds(expected_size: Optional[int]) -> float:
     return max(hard, adaptive)
 
 
+class UnreadableMediaError(Exception):
+    """已确认该消息不提供可下载的媒体。"""
+
+
+_UNREADABLE_MEDIA = (UnreadableMediaError,) + tuple(
+    getattr(errors, name) for name in ("MessageIdInvalidError", "MediaInvalidError", "DocumentInvalidError")
+    if hasattr(errors, name)
+)
+
+
 async def _download_media_with_stall_guard(
     client: TelegramClient,
     message,
@@ -376,7 +386,9 @@ async def _download_media_with_stall_guard(
         last_progress_ts = time.monotonic()
 
     async def _run() -> None:
-        await client.download_media(message, file=file, progress_callback=_progress_cb)
+        result = await client.download_media(message, file=file, progress_callback=_progress_cb)
+        if result is None:
+            raise UnreadableMediaError("该消息没有可下载的媒体")
 
     task = asyncio.create_task(_run())
     start_ts = time.monotonic()
@@ -395,6 +407,7 @@ async def _download_media_with_stall_guard(
     finally:
         if not task.done():
             task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _group_retry_attempts() -> int:
@@ -656,6 +669,29 @@ def build_group_uid(chat_id: int, topic_root_message_id: Optional[int], grouped_
     return f"{chat_id}:{topic_part}:{group_part}"
 
 
+async def run_rclone_copy(args: List[str]) -> int:
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        assert proc.stdout is not None
+        async for line in proc.stdout:
+            logger.info(line.decode(errors="ignore").rstrip())
+        return await proc.wait()
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            drain = asyncio.create_task(proc.communicate())
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                await drain
+                raise
+
+
 class MediaGroupCollector:
     def __init__(
         self,
@@ -668,6 +704,17 @@ class MediaGroupCollector:
         self._tasks: Dict[Tuple[int, int], asyncio.Task] = {}
         self._headers: Dict[Tuple[int, int], Optional[str]] = {}
         self._flush_by_key: Dict[Tuple[int, int], float] = {}
+        self._running: Set[asyncio.Task] = set()
+
+    async def stop(self) -> None:
+        tasks = list(self._running)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+        self._pending.clear()
+        self._headers.clear()
+        self._flush_by_key.clear()
 
     def add(
         self,
@@ -690,6 +737,8 @@ class MediaGroupCollector:
 
         delay = float(self._flush_by_key.get(key, self._flush_seconds))
         self._tasks[key] = asyncio.create_task(self._flush_later(key, delay))
+        self._running.add(self._tasks[key])
+        self._tasks[key].add_done_callback(self._running.discard)
 
     async def _flush_later(self, key: Tuple[int, int], delay: float) -> None:
         try:
@@ -715,8 +764,10 @@ class RcloneUploader:
         self._db = db
         self._queue: "asyncio.Queue[Tuple[int, str, Path, str, asyncio.Future[bool]]]" = asyncio.Queue()
         self._worker: Optional[asyncio.Task] = None
+        self.stopping = False
 
     def start(self) -> None:
+        self.stopping = False
         self._ensure_worker_running(reason="start")
 
     def _ensure_worker_running(self, *, reason: str) -> None:
@@ -755,27 +806,46 @@ class RcloneUploader:
             logger.error("rclone worker 退出状态获取失败", exc_info=True)
 
     async def stop(self) -> None:
+        self.stopping = True
         if self._worker:
             self._worker.cancel()
-            try:
-                await self._worker
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(self._worker, return_exceptions=True)
         self._worker = None
+        while not self._queue.empty():
+            self._queue.get_nowait()[-1].cancel()
+            self._queue.task_done()
 
     async def enqueue(
         self, source_id: int, group_uid: str, local_dir: Path, remote_dir: str
     ) -> "asyncio.Future[bool]":
+        if self.stopping:
+            raise asyncio.CancelledError()
         self._ensure_worker_running(reason="enqueue")
         fut: "asyncio.Future[bool]" = asyncio.get_running_loop().create_future()
         await self._queue.put((int(source_id), str(group_uid), local_dir, str(remote_dir), fut))
         return fut
 
     async def _run(self) -> None:
-        while True:
+        while not self.stopping:
             source_id, group_uid, local_dir, remote_dir, fut = await self._queue.get()
             try:
-                ok = await self._rclone_copy(local_dir, remote_dir)
+                if fut.cancelled():
+                    continue
+                copy_task = asyncio.create_task(self._rclone_copy(local_dir, remote_dir))
+
+                def cancel_copy(result, running=copy_task):
+                    if result.cancelled() and not self.stopping:
+                        running.cancel()
+
+                fut.add_done_callback(cancel_copy)
+                try:
+                    ok = await copy_task
+                except asyncio.CancelledError:
+                    if fut.cancelled() and not self.stopping:
+                        continue
+                    raise
+                finally:
+                    fut.remove_done_callback(cancel_copy)
                 if not ok:
                     self._db.mark_download_group_uploaded(
                         source_id, group_uid, uploaded=False, remote_dir=remote_dir, local_deleted=False
@@ -826,6 +896,8 @@ class RcloneUploader:
                 if fut and (not fut.done()):
                     fut.set_exception(e)
             finally:
+                if not fut.done():
+                    fut.cancel()
                 self._queue.task_done()
 
     async def _rclone_copy(self, local_dir: Path, remote_dir: str) -> bool:
@@ -843,16 +915,7 @@ class RcloneUploader:
         if rclone_exe != "rclone" and not Path(rclone_exe).exists():
             logger.error("未找到 rclone 可执行文件：%s", rclone_exe)
             return False
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        assert proc.stdout is not None
-        async for line in proc.stdout:
-            logger.info(line.decode(errors="ignore").rstrip())
-
-        code = await proc.wait()
+        code = await run_rclone_copy(args)
         if code == 0:
             logger.info(f"上传完成: {remote_dir}")
             return True
@@ -1153,7 +1216,11 @@ async def download_media_group(
 
             tasks = [asyncio.create_task(_download_one(msg)) for msg in messages]
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            first_err = next((r for r in results if isinstance(r, Exception)), None)
+            if uploader.stopping or any(isinstance(result, asyncio.CancelledError) for result in results):
+                raise asyncio.CancelledError()
+            failures = [result for result in results if isinstance(result, Exception)]
+            first_err = next((error for error in failures if not isinstance(error, _UNREADABLE_MEDIA)),
+                             failures[0] if failures else None)
             if first_err is None:
                 # 额外校验：相册可能部分成功部分失败；确保本组每条媒体都已落盘
                 try:
@@ -1184,6 +1251,8 @@ async def download_media_group(
                 pass
             if group_delay > 0:
                 await asyncio.sleep(group_delay)
+            if uploader.stopping:
+                raise asyncio.CancelledError()
             if not await ensure_connected(client, "Downloader"):
                 logger.warning("Downloader 重连未成功，将继续下一次重试")
 
@@ -1198,7 +1267,6 @@ async def download_media_group(
             status="downloaded",
         )
 
-        db.update_download_source_last_message(source_row["id"], prepared_group.last_message_id)
         # 用本组的消息范围展示，更符合“下载了哪些”的直觉
         msg_ids = [int(getattr(m, "id", 0) or 0) for m in messages]
         msg_ids = [mid for mid in msg_ids if mid > 0]
@@ -1280,6 +1348,10 @@ async def download_media_group(
                 error_message=str(e),
             )
         logger.error(f"下载失败: {e}", exc_info=True)
+        if isinstance(e, _UNREADABLE_MEDIA) and not uploader.stopping:
+            group_key = int(getattr(messages[0], "grouped_id", None) or messages[0].id)
+            db.isolate_clone_group(source_row["id"], group_key, [int(message.id) for message in messages], header_text)
+            raise UnreadableMediaError(f"媒体组 {group_key} 已隔离") from e
         return False, int(min_id or 0), None
     finally:
         if group_semaphore is not None:
@@ -1497,29 +1569,59 @@ class DownloaderRuntime:
         self._clone_ui_callbacks: Dict[int, Callable] = {}  # UI更新回调
         self._last_header_text: Dict[int, str] = {}
         self._handler_installed = False
-        self._clone_enqueue_locks: Dict[int, asyncio.Lock] = {}
-        self._clone_enqueued: Dict[int, Dict[int, dict]] = {}
-        self._clone_enqueued_order: Dict[int, "deque[int]"] = {}
+        self._background: Set[asyncio.Task] = set()
+        self._stop_task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
+        if self._stop_task and not self._stop_task.done():
+            raise RuntimeError("下载运行时正在停止")
+        self._stop_task = None
         self._uploader.start()
         if not self._handler_installed:
             self._client.add_event_handler(self._on_new_message, events.NewMessage)
             self._handler_installed = True
 
+    @property
+    def accepting(self) -> bool:
+        return self._handler_installed and self._stop_task is None
+
+    def spawn(self, operation, *args) -> asyncio.Task:
+        if not self.accepting:
+            raise RuntimeError("运行时已停止，请稍后重新操作")
+        task = asyncio.create_task(operation(*args))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    def begin_stop(self) -> None:
+        if self._stop_task is None:
+            self._uploader.stopping = True
+            self._stop_task = asyncio.create_task(self._stop_all())
+
     async def stop(self) -> None:
+        self.begin_stop()
+        try:
+            await asyncio.shield(self._stop_task)
+        except asyncio.CancelledError:
+            await self._stop_task
+            raise
+
+    async def _stop_all(self) -> None:
         if self._handler_installed:
             try:
                 self._client.remove_event_handler(self._on_new_message, events.NewMessage)
             except Exception:
                 pass
             self._handler_installed = False
-        await self._uploader.stop()
-
-        for task in list(self._clone_tasks.values()):
+        tasks = list(self._clone_tasks.values()) + list(self._background)
+        for task in tasks:
             if not task.done():
                 task.cancel()
+        await self._collector.stop()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._clone_tasks.clear()
+        await self._uploader.stop()
 
     def is_cloning(self, source_id: int) -> bool:
         task = self._clone_tasks.get(int(source_id))
@@ -1547,7 +1649,8 @@ class DownloaderRuntime:
             try:
                 callback = self._clone_ui_callbacks[source_id]
                 # 异步调用回调
-                asyncio.create_task(callback(source_id, current))
+                if self.accepting:
+                    self.spawn(callback, source_id, current)
             except Exception as e:
                 logger.warning(f"UI回调执行失败: {e}")
 
@@ -1571,43 +1674,68 @@ class DownloaderRuntime:
         self._sources_by_chat = by_chat
         self._sources_cache_ts = now
 
-    def _get_clone_enqueue_lock(self, source_id: int) -> asyncio.Lock:
-        source_id = int(source_id)
-        lock = self._clone_enqueue_locks.get(source_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._clone_enqueue_locks[source_id] = lock
-        return lock
+    async def _read_queued_group(self, entity, group_key: int, msg_ids: list) -> list:
+        for attempt in range(2):
+            if not self.accepting:
+                raise asyncio.CancelledError()
+            fetched = await self._client.get_messages(entity, ids=msg_ids)
+            messages = fetched if isinstance(fetched, list) else [fetched]
+            available = {int(message.id): message for message in messages if getattr(message, "media", None)
+                         and int(getattr(message, "grouped_id", None) or message.id) == group_key}
+            if sorted(available) == msg_ids:
+                return [available[message_id] for message_id in msg_ids]
+            if not self.accepting:
+                raise asyncio.CancelledError()
+            if attempt == 0:
+                await asyncio.sleep(1)
+        raise UnreadableMediaError("两次读取均未获得完整媒体组")
 
-    async def _enqueue_media_group_after_clone(
-        self,
-        source_id: int,
-        group_key: int,
-        header_text: Optional[str],
-        messages: List,
-    ) -> None:
-        source_id = int(source_id)
-        group_key = int(group_key)
-        message_ids = {int(getattr(m, "id", 0) or 0) for m in messages if int(getattr(m, "id", 0) or 0) > 0}
-        if not message_ids:
-            return
+    async def _process_clone_group(self, source_id: int, entity, group_key: int, visible: Optional[List] = None) -> list:
+        if not self.accepting:
+            raise asyncio.CancelledError()
+        entry = self._db.clone_group_members(source_id, group_key)
+        if not entry:
+            raise RuntimeError("待处理媒体组已变化，请重新继续克隆")
+        if self._db.clone_group_isolated(source_id, group_key):
+            return []
+        message_ids = [row[0] for row in entry]
+        header = next((row[1] for row in entry if row[1]), None)
+        try:
+            if visible and [int(message.id) for message in visible] == message_ids:
+                messages = visible
+            else:
+                messages = await self._read_queued_group(entity, group_key, message_ids)
+            if not self.accepting:
+                raise asyncio.CancelledError()
+            source = self._db.get_download_source(source_id)
+            if not source:
+                raise RuntimeError("来源不存在")
+            ok, _, upload = await download_media_group(
+                self._client, self._cfg, self._db, source, messages, self._uploader,
+                download_semaphore=self._download_semaphore, group_semaphore=self._group_semaphore,
+                header_text=header,
+            )
+        except _UNREADABLE_MEDIA as exc:
+            if not self.accepting:
+                raise asyncio.CancelledError() from exc
+            self._db.isolate_clone_group(source_id, group_key, message_ids, header)
+            logger.warning("媒体组已隔离：来源 %s，组 %s，%s", source_id, group_key, exc)
+            return []
+        if not ok or (self._cfg.rclone_enabled and (upload is None or not await upload)):
+            raise RuntimeError(f"媒体组未完成，已保留队列：{message_ids[0]}")
+        return message_ids
 
-        async with self._get_clone_enqueue_lock(source_id):
-            by_key = self._clone_enqueued.setdefault(source_id, {})
-            order = self._clone_enqueued_order.setdefault(source_id, deque())
-            entry = by_key.get(group_key)
-            if entry is None:
-                by_key[group_key] = {
-                    "header_text": header_text,
-                    "message_ids": set(message_ids),
-                    "enqueued_at": float(time.time()),
-                }
-                order.append(group_key)
-                return
-
-            entry["message_ids"].update(message_ids)
-            if (not entry.get("header_text")) and header_text:
-                entry["header_text"] = header_text
+    async def _confirm_clone_group(
+        self, source_id: int, entity, group_key: int, message_ids: list, scanned_until: Optional[int] = None,
+    ) -> bool:
+        while message_ids:
+            if not self.accepting:
+                raise asyncio.CancelledError()
+            if self._db.acknowledge_clone_group(source_id, group_key, message_ids, scanned_until=scanned_until):
+                return True
+            # 下载、上传或等待前序历史组期间有新成员入队，按完整名单重新处理。
+            message_ids = await self._process_clone_group(source_id, entity, group_key)
+        return False
 
     async def _drain_enqueued_groups_after_clone(
         self,
@@ -1625,63 +1753,16 @@ class DownloaderRuntime:
         entity = await self._client.get_entity(chat_id)
 
         while True:
-            group_key = None
-            entry = None
-            async with self._get_clone_enqueue_lock(source_id):
-                order = self._clone_enqueued_order.get(source_id)
-                if not order:
-                    break
-                group_key = int(order.popleft())
-                entry = (self._clone_enqueued.get(source_id) or {}).pop(group_key, None)
-                if self._clone_enqueued.get(source_id) == {}:
-                    self._clone_enqueued.pop(source_id, None)
-                if self._clone_enqueued_order.get(source_id) and len(self._clone_enqueued_order[source_id]) == 0:
-                    self._clone_enqueued_order.pop(source_id, None)
-
+            entry = self._db.next_clone_group(source_id)
             if not entry:
+                break
+            group_key = int(entry[0]["group_key"])
+            message_ids = await self._process_clone_group(source_id, entity, group_key)
+            if not await self._confirm_clone_group(source_id, entity, group_key, message_ids):
                 continue
-
-            msg_ids = sorted(int(x) for x in (entry.get("message_ids") or set()) if int(x) > 0)
-            if not msg_ids:
-                continue
-
-            fetched = await self._client.get_messages(entity, ids=msg_ids)
-            if fetched is None:
-                continue
-            messages_list = fetched if isinstance(fetched, list) else [fetched]
-            messages_list = [m for m in messages_list if m is not None]
-            if not messages_list:
-                continue
-            messages_list.sort(key=lambda m: int(getattr(m, "id", 0) or 0))
-
-            header = entry.get("header_text")
-            source_latest = self._db.get_download_source(source_id) or source
-            prepared = _prepare_download_group(self._cfg, self._db, source_latest, messages_list, header_text=header)
-            ok, min_id, upload_fut = await download_media_group(
-                self._client,
-                self._cfg,
-                self._db,
-                source_latest,
-                messages_list,
-                self._uploader,
-                download_semaphore=self._download_semaphore,
-                group_semaphore=self._group_semaphore,
-                header_text=header,
-                prepared=prepared,
-            )
-            upload_ok = True
-            if upload_fut is not None:
-                try:
-                    upload_ok = bool(await upload_fut)
-                except Exception:
-                    upload_ok = False
-            if ok and upload_ok:
-                drained += 1
-                if on_group_done:
-                    try:
-                        on_group_done(int(min_id or 0))
-                    except Exception:
-                        pass
+            drained += 1
+            if on_group_done:
+                on_group_done(message_ids[0])
 
         return drained
 
@@ -1698,10 +1779,12 @@ class DownloaderRuntime:
         return total
 
     async def download_media_messages(self, source_id: int, messages: List, header_text: Optional[str] = None) -> None:
+        if not self.accepting:
+            raise asyncio.CancelledError()
         source = self._db.get_download_source(int(source_id))
         if not source:
             raise RuntimeError("来源不存在")
-        await download_media_group(
+        ok, _, upload = await download_media_group(
             self._client,
             self._cfg,
             self._db,
@@ -1712,8 +1795,14 @@ class DownloaderRuntime:
             group_semaphore=self._group_semaphore,
             header_text=header_text,
         )
+        if not ok:
+            raise RuntimeError("补克隆媒体组下载未完成")
+        if self._cfg.rclone_enabled and (upload is None or not await upload):
+            raise RuntimeError("补克隆媒体组上传未完成")
 
     async def download_group_by_message_id(self, source_id: int, message_id: int) -> None:
+        if not self.accepting:
+            raise asyncio.CancelledError()
         source = self._db.get_download_source(int(source_id))
         if not source:
             raise RuntimeError("来源不存在")
@@ -1756,6 +1845,8 @@ class DownloaderRuntime:
         await self.download_media_messages(int(source_id), messages, header_text=None)
 
     async def _on_new_message(self, event) -> None:
+        if not self.accepting:
+            return
         message = event.message
 
         self.refresh_sources_cache()
@@ -1785,6 +1876,9 @@ class DownloaderRuntime:
                 continue
 
             group_key = int(getattr(message, "grouped_id", None) or message.id)
+            if self.is_cloning(source_id):
+                self._db.queue_clone_message(source_id, int(message.id), group_key, self._last_header_text.get(source_id))
+                continue
             flush_seconds = float(self._cfg.media_group_flush_seconds)
 
             self._collector.add(
@@ -1796,23 +1890,22 @@ class DownloaderRuntime:
             )
 
     async def _on_media_group(self, source_id: int, group_key: int, header_text: Optional[str], messages: List) -> None:
-        if self.is_cloning(int(source_id)):
-            await self._enqueue_media_group_after_clone(int(source_id), int(group_key), header_text, messages)
+        if self.is_cloning(int(source_id)) or self._db.clone_group_isolated(source_id, group_key):
+            for message in messages:
+                self._db.queue_clone_message(source_id, int(message.id), group_key, header_text)
             return
         source = self._db.get_download_source(int(source_id))
         if not source:
             return
-        await download_media_group(
-            self._client,
-            self._cfg,
-            self._db,
-            source,
-            messages,
-            self._uploader,
-            download_semaphore=self._download_semaphore,
-            group_semaphore=self._group_semaphore,
-            header_text=header_text,
-        )
+        try:
+            await download_media_group(
+                self._client, self._cfg, self._db, source, messages, self._uploader,
+                download_semaphore=self._download_semaphore,
+                group_semaphore=self._group_semaphore,
+                header_text=header_text,
+            )
+        except UnreadableMediaError:
+            logger.warning("实时媒体组已隔离：来源 %s，组 %s", source_id, group_key)
 
     def start_clone(
         self,
@@ -1820,10 +1913,23 @@ class DownloaderRuntime:
         auto_listen: bool = True,
         start_from_message_id: Optional[int] = None,
     ) -> asyncio.Task:
+        if not self.accepting:
+            raise RuntimeError("下载运行时未启动或正在停止")
         source_id = int(source_id)
         existing = self._clone_tasks.get(source_id)
         if existing and not existing.done():
             return existing
+
+        if start_from_message_id is None and self._db.clone_origin(source_id) is None:
+            start_from_message_id = 1
+            logger.info("来源 %s 的旧断点未确认，本次从最早可访问消息重扫", source_id)
+        if start_from_message_id is not None and not 1 <= start_from_message_id <= 2147483647:
+            raise ValueError("请输入有效的正整数消息 ID")
+
+        # 克隆期间由 is_cloning 分流新消息，数据库只保存克隆结束或中断后的监听意图。
+        if auto_listen:
+            self._db.set_download_source_active(source_id, True)
+            self.refresh_sources_cache(force=True)
 
         # 预先计算初始消息ID,避免UI显示延迟
         source = self._db.get_download_source(source_id)
@@ -1855,9 +1961,8 @@ class DownloaderRuntime:
         )
 
         task = asyncio.create_task(
-            self.clone_source(
+            self._run_clone(
                 source_id,
-                auto_listen=auto_listen,
                 start_from_message_id=start_from_message_id,
             )
         )
@@ -1879,25 +1984,21 @@ class DownloaderRuntime:
         auto_listen: bool = True,
         start_from_message_id: Optional[int] = None,
     ) -> None:
+        await self.start_clone(source_id, auto_listen, start_from_message_id)
+
+    async def _run_clone(
+        self,
+        source_id: int,
+        start_from_message_id: Optional[int] = None,
+    ) -> None:
         source_id = int(source_id)
         source = self._db.get_download_source(source_id)
         if not source:
             raise RuntimeError("来源不存在")
 
-        async with self._get_clone_enqueue_lock(source_id):
-            self._clone_enqueued.pop(source_id, None)
-            self._clone_enqueued_order.pop(source_id, None)
-
-        # 清理旧的失败记录，避免重启后显示旧的失败数据
-        self._db.clear_failed_download_groups(source_id)
-
         if start_from_message_id is not None:
-            start_from = int(start_from_message_id)
-            if start_from > 0:
-                # 无论起始ID大于、小于还是等于已记录的 last_message_id，都重置为指定位置
-                # 确保从用户指定的起始ID开始克隆（Telethon min_id 是严格大于，所以用 start-1）
-                self._db.set_download_source_last_message(source_id, max(0, start_from - 1))
-                source = self._db.get_download_source(source_id) or source
+            self._db.set_clone_origin(source_id, start_from_message_id)
+            source = self._db.get_download_source(source_id) or source
 
         # 计算初始消息 ID,确保至少为 1,避免显示"计算中"
         # 注意:start_clone 中已经预设了初始值,这里可以复用或重新计算(覆盖)
@@ -1932,15 +2033,14 @@ class DownloaderRuntime:
             start_from_message_id=int(start_from_message_id or init_msg_id),
         )
 
-        # 克隆期间：来源置为 inactive；新消息仍会被捕获，但媒体组会排队到克隆完成后再处理，避免并发重复下载
-        self._db.set_download_source_active(source_id, False)
-        self.refresh_sources_cache(force=True)
         ok = False
         attempts = max(1, int(_clone_retry_attempts()))
         last_err: Optional[Exception] = None
 
         for attempt in range(1, attempts + 1):
             try:
+                if not self.accepting:
+                    raise asyncio.CancelledError()
                 if not await ensure_connected(self._client, "Clone"):
                     raise ConnectionError("Telegram 未连接或未授权")
 
@@ -2008,32 +2108,32 @@ class DownloaderRuntime:
                         current_msg_id=int(min_msg_id or 0),
                     )
 
-                await backfill_single_source(
-                    self._client,
-                    self._cfg,
-                    self._db,
-                    source,
-                    self._uploader,
-                    download_semaphore=self._download_semaphore,
-                    group_semaphore=self._group_semaphore,
-                    start_from_message_id=start_from_message_id,
-                    max_message_id=max_clone_message_id,
-                    progress_hook=on_message_progress,
-                )
+                inflight = deque()
+                try:
+                    await _backfill_single_source(
+                        self, self._db.get_download_source(source_id) or source, inflight,
+                        max_message_id=max_clone_message_id,
+                        progress_hook=on_message_progress,
+                    )
+                finally:
+                    for task in inflight:
+                        task.cancel()
+                    await asyncio.gather(*inflight, return_exceptions=True)
 
                 queued_done = await self._drain_clone_queue_until_idle(source_id, on_group_done=on_queued_group_done)
                 if queued_done > 0:
                     logger.info("克隆期间入队的新增媒体组已处理完成: source=%s count=%s", str(source_id), str(queued_done))
 
-                self._update_clone_progress(source_id, status="done", finished_at=float(time.time()))
+                isolated_count = len(self._db.isolated_clone_groups(source_id))
+                if isolated_count:
+                    logger.warning("来源 %s 扫描结束，%s 个隔离组未完成，可用 /queue 查看", source_id, isolated_count)
+                self._update_clone_progress(source_id, status="partial" if isolated_count else "done",
+                                            isolated_count=isolated_count, finished_at=float(time.time()))
                 ok = True
                 last_err = None
                 break
             except asyncio.CancelledError:
                 self._update_clone_progress(source_id, status="cancelled", finished_at=float(time.time()))
-                async with self._get_clone_enqueue_lock(source_id):
-                    self._clone_enqueued.pop(source_id, None)
-                    self._clone_enqueued_order.pop(source_id, None)
                 raise
             except ConnectionError as e:
                 last_err = e
@@ -2059,16 +2159,8 @@ class DownloaderRuntime:
             err = last_err or RuntimeError("克隆失败（未知原因）")
             self._update_clone_progress(source_id, status="failed", last_error=str(err), finished_at=float(time.time()))
             logger.error(f"克隆失败: source={source_id} err={err}", exc_info=True)
-            async with self._get_clone_enqueue_lock(source_id):
-                self._clone_enqueued.pop(source_id, None)
-                self._clone_enqueued_order.pop(source_id, None)
             raise err
-        if auto_listen and ok:
-            self._db.set_download_source_active(source_id, True)
         self.refresh_sources_cache(force=True)
-        async with self._get_clone_enqueue_lock(source_id):
-            self._clone_enqueued.pop(source_id, None)
-            self._clone_enqueued_order.pop(source_id, None)
 
 
 async def run_downloader(backfill: bool) -> None:
@@ -2079,10 +2171,6 @@ async def run_downloader(backfill: bool) -> None:
     cfg.download_root_dir.mkdir(parents=True, exist_ok=True)
 
     db = Database()
-    try:
-        db.refresh_download_source_last_message_from_groups()
-    except Exception:
-        pass
 
     supervise_reconnect = _env_bool("TG_SUPERVISE_RECONNECT", True)
     reconnect_delay = float(_env_float("TG_RECONNECT_DELAY_INITIAL_SECONDS", 2.0))
@@ -2093,25 +2181,19 @@ async def run_downloader(backfill: bool) -> None:
     runtime = DownloaderRuntime(client, cfg, db)
     runtime.start()
 
-    if backfill:
-        # CLI 模式：对“所有来源”执行一次克隆，然后自动开启监听
-        sources = db.list_download_sources(active_only=False)
-        if not sources:
-            logger.warning("当前没有任何来源，请先运行: python manage_sources.py 或使用管理 Bot 添加来源")
-        for s in sources:
-            await runtime.clone_source(int(s["id"]), auto_listen=True)
-
-    logger.info("开始监听新消息（仅媒体）")
     try:
+        if backfill:
+            for source in db.list_download_sources(active_only=False):
+                await runtime.clone_source(int(source["id"]), auto_listen=True)
+
+        logger.info("开始监听新消息（仅媒体）")
         while True:
             watchdog = asyncio.create_task(_connection_watchdog(client, "Downloader"))
-            await client.run_until_disconnected()
-            if not watchdog.done():
+            try:
+                await client.run_until_disconnected()
+            finally:
                 watchdog.cancel()
-                try:
-                    await watchdog
-                except Exception:
-                    pass
+                await asyncio.gather(watchdog, return_exceptions=True)
             if not supervise_reconnect:
                 break
             logger.warning("检测到 Telegram 连接已断开，%ss 后尝试重连…", int(reconnect_delay))
@@ -2131,46 +2213,18 @@ async def run_downloader(backfill: bool) -> None:
         await client.disconnect()
 
 
-async def backfill_sources(
-    client: TelegramClient,
-    cfg: AppConfig,
-    db: Database,
-    sources: List[dict],
-    uploader: RcloneUploader,
-    download_semaphore: Optional[asyncio.Semaphore] = None,
-) -> None:
-    logger.info("开始历史克隆下载（按媒体组）")
-
-    for source in sources:
-        await backfill_single_source(
-            client,
-            cfg,
-            db,
-            source,
-            uploader,
-            download_semaphore=download_semaphore,
-            group_semaphore=None,
-            start_from_message_id=None,
-        )
-
-
-async def backfill_single_source(
-    client: TelegramClient,
-    cfg: AppConfig,
-    db: Database,
+async def _backfill_single_source(
+    runtime: DownloaderRuntime,
     source: dict,
-    uploader: RcloneUploader,
-    download_semaphore: Optional[asyncio.Semaphore] = None,
-    group_semaphore: Optional[asyncio.Semaphore] = None,
-    start_from_message_id: Optional[int] = None,
+    inflight: deque,
     max_message_id: Optional[int] = None,
     progress_hook: Optional[Callable[..., None]] = None,
 ) -> None:
+    client = runtime._client
+    db = runtime._db
+    source_id = int(source["id"])
     chat_id = int(source["chat_id"])
     last_message_id = int(source.get("last_message_id") or 0)
-    if start_from_message_id is not None:
-        # Telethon 的 min_id 是“严格大于”，这里用 start-1 实现包含 start
-        last_message_id = max(0, int(start_from_message_id) - 1)
 
     logger.info(f"历史克隆: source={source['id']} chat_id={chat_id} last_message_id={last_message_id}")
 
@@ -2187,23 +2241,15 @@ async def backfill_single_source(
     pending_header_text: Optional[str] = None
     last_header_text: Optional[str] = None
 
-    inflight: Set[asyncio.Task] = set()
-    max_inflight_groups = max(5, int(cfg.max_group_concurrency) * 2)
-    inflight_progress_ids: Set[int] = set()
-    upload_inflight: Set[asyncio.Future[bool]] = set()
+    max_inflight_groups = max(5, int(runtime._cfg.max_group_concurrency) * 2)
 
-    async def _drain_inflight_if_needed() -> None:
-        nonlocal inflight
-        if len(inflight) < max_inflight_groups:
-            return
-        done, pending = await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
-        inflight = set(pending)
-        # 触发异常也不影响整体流程（download_media_group 内部会记录失败）
-        for t in done:
-            try:
-                _ = t.exception()
-            except Exception:
-                pass
+    async def _commit_first() -> None:
+        # 按遍历顺序确认，隔离组保留独立重试记录，暂时失败时停止推进。
+        group_key, scanned_until, message_ids = await asyncio.shield(inflight[0])
+        completed = await runtime._confirm_clone_group(source_id, entity, group_key, message_ids, scanned_until)
+        inflight.popleft()
+        if progress_hook:
+            progress_hook(scanned_count=message_count, is_group_done=completed, current_msg_id=scanned_until)
 
     def _reset_pending() -> None:
         nonlocal pending_group_key, pending_messages, pending_header_text
@@ -2217,93 +2263,22 @@ async def backfill_single_source(
             _reset_pending()
             return
 
-        await _drain_inflight_if_needed()
-
         messages_snapshot = list(pending_messages)
         header_snapshot = pending_header_text
-        # 使用“当前未上传完成的并发窗口最小消息ID”作为进度标记
-        min_id = int(min(m.id for m in messages_snapshot))
-        last_id = int(max(m.id for m in messages_snapshot))
         _reset_pending()
 
-        # 这里按"消息遍历顺序"预分配日期/编号，避免并发导致 TG@BieLaoZai_002/009 这种乱序编号
-        # 运行中可能发生"重命名来源"等变更；这里每次落盘前以数据库最新值为准（主要是 display_title 影响目录名）。
-        source_latest = db.get_download_source(int(source.get("id") or 0)) or source
-        prepared = _prepare_download_group(cfg, db, source_latest, messages_snapshot, header_text=header_snapshot)
-        if not prepared:
-            return
+        message_ids = [int(message.id) for message in messages_snapshot]
+        group_key = int(getattr(messages_snapshot[0], "grouped_id", None) or message_ids[0])
+        db.queue_clone_group(source_id, group_key, message_ids, header_snapshot)
 
-        task = asyncio.create_task(
-            download_media_group(
-                client,
-                cfg,
-                db,
-                source_latest,
-                messages_snapshot,
-                uploader,
-                download_semaphore=download_semaphore,
-                group_semaphore=group_semaphore,
-                header_text=header_snapshot,
-                prepared=prepared,
-            )
-        )
+        async def _complete_group() -> Tuple[int, int, list]:
+            members = await runtime._process_clone_group(source_id, entity, group_key, messages_snapshot)
+            # 队列可能含有历史遍历尚未到达的更大 ID，不允许它们抬高历史断点。
+            return group_key, max(message_ids), members
 
-        inflight_progress_ids.add(min_id)
-
-        def _notify_progress(is_group_done: bool, fallback_current: int) -> None:
-            if not progress_hook:
-                return
-            current = int(min(inflight_progress_ids)) if inflight_progress_ids else int(fallback_current or 0)
-            try:
-                progress_hook(scanned_count=message_count, is_group_done=is_group_done, current_msg_id=current)
-            except Exception:
-                pass
-
-        # 下载完成后：若启用 rclone，则等待 rclone 上传 future 完成再推进进度
-        if progress_hook:
-            def on_download_done(t: asyncio.Task) -> None:
-                try:
-                    if t.cancelled():
-                        inflight_progress_ids.discard(min_id)
-                        _notify_progress(is_group_done=False, fallback_current=min_id)
-                        return
-                    if t.exception() is not None:
-                        inflight_progress_ids.discard(min_id)
-                        _notify_progress(is_group_done=False, fallback_current=min_id)
-                        return
-
-                    ok, _pid, upload_fut = t.result()
-                    if not ok:
-                        inflight_progress_ids.discard(min_id)
-                        _notify_progress(is_group_done=False, fallback_current=min_id)
-                        return
-
-                    if upload_fut is None:
-                        inflight_progress_ids.discard(min_id)
-                        _notify_progress(is_group_done=True, fallback_current=min_id)
-                        return
-
-                    upload_inflight.add(upload_fut)
-
-                    def on_upload_done(f: asyncio.Future[bool]) -> None:
-                        try:
-                            upload_inflight.discard(f)
-                            upload_ok = False
-                            if not f.cancelled():
-                                upload_ok = bool(f.result())
-                        except Exception:
-                            upload_ok = False
-                        inflight_progress_ids.discard(min_id)
-                        _notify_progress(is_group_done=bool(upload_ok), fallback_current=min_id)
-
-                    upload_fut.add_done_callback(on_upload_done)
-                except Exception:
-                    pass
-
-            task.add_done_callback(on_download_done)
-
-        inflight.add(task)
-        await _drain_inflight_if_needed()
+        inflight.append(asyncio.create_task(_complete_group()))
+        if len(inflight) >= max_inflight_groups:
+            await _commit_first()
 
     async def _handle_message(msg) -> None:
         nonlocal pending_group_key, pending_messages, pending_header_text, last_header_text
@@ -2416,10 +2391,8 @@ async def backfill_single_source(
     if pending_messages:
         await _flush_pending()
 
-    if inflight:
-        await asyncio.gather(*list(inflight), return_exceptions=True)
-    if upload_inflight:
-        await asyncio.gather(*list(upload_inflight), return_exceptions=True)
+    while inflight:
+        await _commit_first()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
