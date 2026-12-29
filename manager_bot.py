@@ -48,8 +48,12 @@ except Exception:
     qrcode = None
 
 from database import Database
-from bot import DownloaderRuntime, load_config as load_downloader_config, run_rclone_copy, sanitize_path_component, setup_logging
+from bot import DownloaderRuntime, RcloneDrive, load_config as load_downloader_config, sanitize_path_component, setup_logging
 from login_webapp import MiniAppHttpServer, PublicLoginError
+from upload import UploadError, parse_admin_ids
+
+
+logger = logging.getLogger(__name__)
 
 
 _TELETHON_AUTH_LOG_LOCK = asyncio.Lock()
@@ -109,17 +113,6 @@ def _env_float(name: str, default: float) -> float:
         return float(value)
     except ValueError:
         raise ValueError(f"环境变量 {name} 必须是数字")
-
-
-def _parse_admin_ids(raw: str) -> List[int]:
-    parts = re.split(r"[\s,;]+", (raw or "").strip())
-    ids: List[int] = []
-    for p in parts:
-        if not p:
-            continue
-        if p.isdigit() or (p.startswith("-") and p[1:].isdigit()):
-            ids.append(int(p))
-    return sorted(set(ids))
 
 
 _SQLITE_SUFFIXES = ("", "-journal", "-wal", "-shm")
@@ -675,13 +668,6 @@ def _help_text() -> str:
     )
 
 
-def _normalize_rclone_remote(remote: str) -> str:
-    remote = (remote or "").strip()
-    if not remote:
-        return ""
-    return remote if remote.endswith(":") else f"{remote}:"
-
-
 async def main_async() -> None:
     load_dotenv()
     setup_logging(_env_bool("DEBUG", False))
@@ -691,7 +677,7 @@ async def main_async() -> None:
     bot_token = _env_str("BOT_TOKEN")
 
     admin_raw = _env_str("ADMIN_USER_IDS", "") or ""
-    admin_ids = _parse_admin_ids(admin_raw)
+    admin_ids = parse_admin_ids(admin_raw)
 
     if not api_id or not api_hash:
         raise RuntimeError("请在 .env 中配置 API_ID 与 API_HASH")
@@ -734,7 +720,8 @@ async def main_async() -> None:
     # 下载器运行时（监听 + 下载）
     downloader_cfg = load_downloader_config()
     downloader_cfg.download_root_dir.mkdir(parents=True, exist_ok=True)
-    runtime = DownloaderRuntime(user_client, downloader_cfg, db)
+    drive = RcloneDrive(downloader_cfg)
+    runtime = DownloaderRuntime(user_client, downloader_cfg, db, drive)
     runtime_started = False
     if user_ready:
         runtime.start()
@@ -900,7 +887,7 @@ async def main_async() -> None:
                     raise RuntimeError("candidate session not authorized")
                 if shutting_down:
                     raise asyncio.CancelledError()
-                replacement_runtime = DownloaderRuntime(replacement, downloader_cfg, db)
+                replacement_runtime = DownloaderRuntime(replacement, downloader_cfg, db, drive)
                 replacement_runtime.refresh_sources_cache(force=True)
                 replacement_runtime.start()
                 user_client = replacement
@@ -1113,7 +1100,7 @@ async def main_async() -> None:
             except Exception:
                 pass
             if (not runtime_started) or getattr(runtime, "_client", None) is not user_client:
-                runtime = DownloaderRuntime(user_client, downloader_cfg, db)
+                runtime = DownloaderRuntime(user_client, downloader_cfg, db, drive)
             if shutting_down:
                 return
             runtime.refresh_sources_cache(force=True)
@@ -1400,11 +1387,15 @@ async def main_async() -> None:
         cloning_lines: List[str] = []
         total_downloaded = 0
         total_failed = 0
+        pending_uploads = 0
+        upload_failures = 0
         for s in sources_all:
             sid = int(s["id"])
             counts = db.count_download_groups_by_status(sid)
-            total_downloaded += int(counts.get("total", 0))
+            total_downloaded += int(counts.get("downloaded", 0)) + int(counts.get("uploaded", 0))
             total_failed += int(counts.get("failed", 0))
+            pending_uploads += counts["pending_uploads"]
+            upload_failures += counts["upload_failed"]
             if runtime.is_cloning(sid):
                 prog = None
                 try:
@@ -1436,8 +1427,10 @@ async def main_async() -> None:
             f"- 账号：{'已登录' if user_ready else '未登录'}",
             f"- 来源：{len(sources_all)}（启用 {len(sources_active)}）",
             f"- 超级群组记录：{len(forum_groups)}",
-            f"- 已下载媒体组：{total_downloaded}（失败 {total_failed}）",
+            f"- 已下载记录：{total_downloaded} 组，下载失败：{total_failed} 组",
         ]
+        if downloader_cfg.rclone_enabled:
+            lines.append(f"- 尚未确认上传：{pending_uploads} 组（其中上传失败 {upload_failures} 组）")
         if upload_q is not None:
             lines.append(f"- 待上传队列：{upload_q}")
         if cloning_lines:
@@ -1911,32 +1904,23 @@ async def main_async() -> None:
                     await event.answer("该来源正在上传中")
                     return
 
-                rclone_remote = _normalize_rclone_remote(os.environ.get("RCLONE_REMOTE") or "")
+                rclone_remote = downloader_cfg.rclone_remote
                 if not rclone_remote:
                     await event.answer("请先在 .env 配置 RCLONE_REMOTE", alert=True)
                     return
 
-                source_title = sanitize_path_component(str(source.get("display_title") or f"source_{source_id}"))
+                source_title = sanitize_path_component(source.get("display_title") or f"chat_{abs(source['chat_id'])}")
                 local_dir = downloader_cfg.download_root_dir / source_title
                 if not local_dir.exists():
                     await event.answer("本地目录不存在", alert=True)
                     return
 
-                remote_base = (os.environ.get("RCLONE_REMOTE_BASE_DIR") or "").strip("/\\")
+                remote_base = (downloader_cfg.rclone_remote_base_dir or "").strip("/\\")
                 remote_rel = "/".join(part for part in [remote_base, source_title] if part)
                 remote_dir = f"{rclone_remote}{remote_rel}"
                 if not re.match(r"^[A-Za-z0-9_\\-]+:", str(remote_dir or "")):
                     await event.answer("远端路径无效（缺少 remote 前缀 `<name>:`）", alert=True)
                     return
-
-                rclone_exe = "rclone"
-                if Path("./rclone.exe").exists():
-                    rclone_exe = str(Path("./rclone.exe"))
-                elif Path("./rclone").exists():
-                    rclone_exe = str(Path("./rclone"))
-
-                extra_args_raw = os.environ.get("RCLONE_EXTRA_ARGS") or ""
-                extra_args = [a for a in extra_args_raw.split() if a.strip()]
 
                 title = str(source.get("display_title") or f"source_{source_id}")
                 await event.answer("开始上传…")
@@ -1948,42 +1932,21 @@ async def main_async() -> None:
 
                 async def _run_upload() -> None:
                     try:
-                        args = [rclone_exe, "copy", str(local_dir), str(remote_dir), "--create-empty-src-dirs"]
-                        args.extend(extra_args)
-                        try:
-                            await bot_client.edit_message(
-                                int(event.chat_id),
-                                int(msg.id),
-                                f"⬆ 正在上传来源目录：{title}\n本地：{local_dir}\n远端：{remote_dir}\n命令：{' '.join(args)}",
-                                buttons=_reply_menu_keyboard(),
-                            )
-                        except Exception:
-                            pass
-                        code = await run_rclone_copy(args)
-                        if code == 0:
-                            await bot_client.edit_message(
-                                int(event.chat_id),
-                                int(msg.id),
-                                f"✅ 上传完成：{title}\n远端：{remote_dir}",
-                                buttons=_reply_menu_keyboard(),
-                            )
-                        else:
-                            await bot_client.edit_message(
-                                int(event.chat_id),
-                                int(msg.id),
-                                f"❌ 上传失败(code={code})：{title}\n远端：{remote_dir}",
-                                buttons=_reply_menu_keyboard(),
-                            )
-                    except Exception as e:
-                        try:
-                            await bot_client.edit_message(
-                                int(event.chat_id),
-                                int(msg.id),
-                                f"❌ 上传异常：{title}\n原因：{e}",
-                                buttons=_reply_menu_keyboard(),
-                            )
-                        except Exception:
-                            pass
+                        await owner.upload_source(source_id, local_dir, remote_dir)
+                        result = f"✅ 上传并校验完成：{title}\n远端：{remote_dir}"
+                    except UploadError as exc:
+                        result = f"❌ 上传失败：{title}\n原因：{exc}"
+                    except Exception as exc:
+                        result = f"❌ 上传异常：{title}\n原因：{exc}"
+                    try:
+                        await bot_client.edit_message(
+                            int(event.chat_id),
+                            int(msg.id),
+                            result,
+                            buttons=_reply_menu_keyboard(),
+                        )
+                    except Exception:
+                        pass
 
                 if not _can_dispatch(owner):
                     await event.reply("账号状态已变化，未启动上传。")
@@ -2542,6 +2505,7 @@ async def main_async() -> None:
             logger.exception("安全登录面板 API 启动失败；将通过 Bot 提供扫码登录回退。")
     watchdog_task = asyncio.create_task(_session_watchdog())
     login_cleanup_task = asyncio.create_task(_expire_login_requests())
+    drive_watchdog = asyncio.create_task(drive.watch())
     logger.info("管理 Bot 已启动")
     try:
         async with user_state_lock:
@@ -2553,7 +2517,8 @@ async def main_async() -> None:
         runtime.begin_stop()
         watchdog_task.cancel()
         login_cleanup_task.cancel()
-        await asyncio.gather(watchdog_task, login_cleanup_task, return_exceptions=True)
+        drive_watchdog.cancel()
+        await asyncio.gather(watchdog_task, login_cleanup_task, drive_watchdog, return_exceptions=True)
         # 同一时刻只有一个切换任务持锁。只取消尚未回滚的任务，等待其文件清理完毕。
         switching = [attempt for attempt in login_requests.values() if attempt.get("switch_task")]
         for attempt in switching:
@@ -2570,6 +2535,11 @@ async def main_async() -> None:
         qr_states.clear()
         for reference in list(login_requests):
             await _discard_login_request(reference)
+        for task in upload_tasks.values():
+            if not task.done():
+                task.cancel()
+        if upload_tasks:
+            await asyncio.gather(*upload_tasks.values(), return_exceptions=True)
         await runtime.stop()
         await bot_client.disconnect()
         if not recovery_required and user_client.is_connected():
