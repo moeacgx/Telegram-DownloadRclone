@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f2f6f9">
+  <title>账号登录 · 网盘下载助手</title>
+  <style>
+    :root{color-scheme:light;--ink:#132f44;--muted:#476074;--line:#ccdbe2;--blue:#096aa5;--green:#126959;--surface:#fff;--bg:#f2f6f9;--error:#a02c21}
+    *{box-sizing:border-box}body{margin:0;min-height:100dvh;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom);background:var(--bg);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+    main{width:min(100%,520px);margin:0 auto;padding:28px 0 32px}header{display:flex;align-items:center;gap:12px;margin-bottom:20px}.mark{width:44px;height:44px;display:grid;place-items:center;border-radius:50%;background:var(--blue);color:white}h1{font-size:21px;line-height:1.3;margin:0}header p,.hint{margin:3px 0 0;color:var(--muted);font-size:14px}section{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:22px;box-shadow:0 12px 36px #183b5012}h2{margin:0 0 8px;font-size:20px}.copy{margin:0 0 20px;color:var(--muted)}label{display:block;margin:16px 0 6px;font-weight:600}input{width:100%;min-height:50px;border:1px solid #9eb6c2;border-radius:10px;padding:11px 13px;font:inherit;color:var(--ink);background:white}input:focus-visible,button:focus-visible{outline:3px solid #6a3cbe;outline-offset:2px}button{width:100%;min-height:48px;margin-top:14px;padding:10px 16px;border:1px solid var(--line);border-radius:10px;background:white;color:#10547c;font:inherit;font-weight:650;touch-action:manipulation}button.primary{background:var(--blue);border-color:var(--blue);color:white}button:disabled{opacity:.58}button:active{filter:brightness(.94)}.status{min-height:25px;margin-top:14px;color:var(--muted)}.status.error{color:var(--error)}.status.good{color:var(--green)}.privacy{margin:16px 2px 0;color:var(--muted);font-size:13px}.hidden{display:none!important}
+    @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
+  </style>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+  <main>
+    <header><span class="mark" aria-hidden="true"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg></span><div><h1>网盘下载助手</h1><p>安全账号登录</p></div></header>
+    <section aria-live="polite">
+      <div id="phone-step"><h2>使用手机号登录</h2><p class="copy">验证码和两步验证仅在此受保护面板内提交。</p><label for="phone">手机号（含国家/地区代码）</label><input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+国家代码" maxlength="32"><button id="send" class="primary">发送验证码</button></div>
+      <div id="code-step" class="hidden"><h2>输入验证码</h2><p class="copy">在 Telegram 官方客户端中查看验证码。</p><label for="code">验证码</label><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="32"><button id="verify" class="primary">验证并继续</button></div>
+      <div id="secret-step" class="hidden"><h2>两步验证</h2><p class="copy">输入你的 Telegram 两步验证密码。</p><label for="secret">两步验证密码</label><input id="secret" type="pass&#119;ord" autocomplete="current-pass&#119;ord" maxlength="256"><button id="finish" class="primary">完成登录</button></div>
+      <div id="done-step" class="hidden"><h2>登录状态</h2><p class="copy">可返回 Bot 查看账号状态。</p><button id="close">返回 Bot</button></div>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+      <button id="cancel">取消登录</button>
+    </section>
+    <p class="privacy">此页面通过 Telegram Mini App 身份校验，仅限管理员使用。切换失败时请在 Bot 中核对账号和监听状态。</p>
+  </main>
+  <script src="/login_webapp.js" defer></script>
+</body>
+</html>

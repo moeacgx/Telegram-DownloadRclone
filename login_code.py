@@ -42,8 +42,13 @@ def _html(value: object) -> str:
     return html.escape(str(value), quote=False)
 
 
+def reverse_login_code(code: str) -> str:
+    return str(code)[::-1]
+
+
 def format_login_code_notice(code: str, raw_text: str, account_label: str) -> str:
-    title = "🔐 <b>登录验证码"
+    display_code = reverse_login_code(code)
+    title = "🔐 <b>登录验证码（倒序）"
     if account_label:
         title += f" · {_html(account_label)}"
     title += "</b>"
@@ -51,12 +56,12 @@ def format_login_code_notice(code: str, raw_text: str, account_label: str) -> st
         title,
         "📱 Telegram 官方通知",
         "",
-        f"<blockquote>🔑 <b><code>{_html(code)}</code></b></blockquote>",
+        f"<blockquote>🔑 <b><code>{_html(display_code)}</code></b></blockquote>",
         "",
-        "请在 Telegram 登录界面输入，<b>验证码有时效，请尽快使用</b>。",
+        "验证码已倒序发送，请<b>从右往左读取</b>后输入，<b>验证码有时效，请尽快使用</b>。",
         "⚠️ 不是本人操作请忽略，千万别把验证码告诉别人。",
     ]
-    original = (raw_text or "").strip()
+    original = (raw_text or "").strip().replace(code, display_code)
     if original:
         if len(original) > 500:
             original = original[:500].rstrip() + "…"
