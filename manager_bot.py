@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""管理 Bot（仅管理，不推送不转发）
+"""管理 Bot（管理来源、账号、上传失败及网盘授权通知）
 
 能力：
 - 添加频道：自动读取频道标题，写入 download_sources
@@ -16,16 +16,13 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import io
+import logging
 import os
 import re
-import secrets
-import shutil
 import sys
 import time
 import urllib.parse
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,8 +35,8 @@ try:
 except ImportError:
     socks = None
 
-from telethon import TelegramClient, events, functions, Button, types
-from telethon.errors import SessionPasswordNeededError, UnauthorizedError
+from telethon import TelegramClient, events, functions, Button
+from telethon.errors import SessionPasswordNeededError
 from telethon.errors.rpcerrorlist import MessageNotModifiedError, ReplyMarkupInvalidError
 
 try:
@@ -49,36 +46,9 @@ except Exception:
 
 from database import Database
 from bot import DownloaderRuntime, RcloneDrive, load_config as load_downloader_config, sanitize_path_component, setup_logging
-from login_webapp import MiniAppHttpServer, PublicLoginError
 from upload import UploadError, parse_admin_ids
 
-
 logger = logging.getLogger(__name__)
-
-
-_TELETHON_AUTH_LOG_LOCK = asyncio.Lock()
-_TELETHON_AUTH_LOG_USERS = 0
-_TELETHON_AUTH_LOG_LEVEL: Optional[int] = None
-
-
-@asynccontextmanager
-async def _quiet_telethon_auth_logs():
-    """Prevent library debug records from exposing auth inputs or QR payloads."""
-    global _TELETHON_AUTH_LOG_USERS, _TELETHON_AUTH_LOG_LEVEL
-    logger = logging.getLogger("telethon")
-    async with _TELETHON_AUTH_LOG_LOCK:
-        if _TELETHON_AUTH_LOG_USERS == 0:
-            _TELETHON_AUTH_LOG_LEVEL = logger.level
-            logger.setLevel(logging.CRITICAL + 1)
-        _TELETHON_AUTH_LOG_USERS += 1
-    try:
-        yield
-    finally:
-        async with _TELETHON_AUTH_LOG_LOCK:
-            _TELETHON_AUTH_LOG_USERS -= 1
-            if _TELETHON_AUTH_LOG_USERS == 0:
-                logger.setLevel(_TELETHON_AUTH_LOG_LEVEL if _TELETHON_AUTH_LOG_LEVEL is not None else logging.WARNING)
-                _TELETHON_AUTH_LOG_LEVEL = None
 
 
 def _env_int(name: str, default: Optional[int] = None) -> Optional[int]:
@@ -113,65 +83,6 @@ def _env_float(name: str, default: float) -> float:
         return float(value)
     except ValueError:
         raise ValueError(f"环境变量 {name} 必须是数字")
-
-
-_SQLITE_SUFFIXES = ("", "-journal", "-wal", "-shm")
-_SWITCH_PHASES = {"promoting", "rolling_back"}
-_BUSY_LOGIN_PHASES = _SWITCH_PHASES | {"starting", "checking_code", "checking_secret"}
-
-
-def _session_files(database: Path) -> List[Path]:
-    return [Path(str(database) + suffix) for suffix in _SQLITE_SUFFIXES]
-
-
-def _remove_session_files(database: Path) -> None:
-    for path in _session_files(database):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            logging.getLogger(__name__).warning("未能清理会话临时文件：%s", path.name)
-
-
-def _copy_session_files(source: Path, target: Path) -> None:
-    for original, copy in zip(_session_files(source), _session_files(target)):
-        try:
-            original.stat()
-        except FileNotFoundError:
-            if original == source:
-                raise
-            continue
-        shutil.copy2(original, copy)
-
-
-def _install_session_files(staged: Path, active: Path) -> None:
-    # 所有 SQLite 连接已关闭；先隔离旧旁文件，主库最后替换，全程不让出事件循环。
-    for incoming, current in zip(_session_files(staged)[1:], _session_files(active)[1:]):
-        try:
-            os.replace(incoming, current)
-        except FileNotFoundError:
-            current.unlink(missing_ok=True)
-    os.replace(staged, active)
-
-
-def _restrict_session_file_permissions(session_path: str) -> None:
-    for path in _session_files(Path(session_path + ".session")):
-        if path.exists():
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-
-
-def _is_secure_webapp_url(value: str) -> bool:
-    try:
-        parsed = urllib.parse.urlparse((value or "").strip())
-        return bool(
-            parsed.scheme == "https" and parsed.hostname
-            and not parsed.username and not parsed.password
-            and parsed.path in {"", "/"} and not parsed.query and not parsed.fragment
-        )
-    except ValueError:
-        return False
 
 
 def build_proxy() -> Optional[Tuple[int, str, int, bool, Optional[str], Optional[str]]]:
@@ -310,7 +221,6 @@ class QrLoginState:
     message_id: Optional[int] = None
     status: str = "pending"
     error: Optional[str] = None
-    reference: Optional[str] = None
     task: Optional[asyncio.Task] = field(default=None, repr=False)
 
 
@@ -319,16 +229,9 @@ def _reply_menu_keyboard() -> List[List[Button]]:
     return [
         [Button.text("添加频道", **kw), Button.text("添加群话题", **kw)],
         [Button.text("频道列表", **kw), Button.text("超级群组列表", **kw)],
-        [Button.text("账号登录", **kw), Button.text("状态", **kw)],
+        [Button.text("账号管理", **kw), Button.text("状态", **kw)],
         [Button.text("帮助", **kw), Button.text("菜单", **kw)],
     ]
-
-
-def _webapp_button(url: str) -> types.ReplyInlineMarkup:
-    """Build the raw WebView button in an inline keyboard for private chats."""
-    return types.ReplyInlineMarkup(
-        rows=[types.KeyboardButtonRow(buttons=[types.KeyboardButtonWebView(text="打开安全登录面板", url=url)])]
-    )
 
 
 def _truncate_button_text(text: str, limit: int = 50) -> str:
@@ -432,8 +335,11 @@ def generate_source_list_message(
 
     text_lines: List[str] = [f"📋 频道/话题列表（{page + 1}/{pages}）\n"]
     if not user_ready:
-        text_lines.append("⚠️ 账号未登录，列表仅展示，操作将被禁用。\n")
+        text_lines.append("⚠️ 账号未登录，克隆/补克隆等需要 Telegram 会话的操作将被禁用；监听开关仍可调整。\n")
     buttons: List[List[Button]] = []
+    active_count = sum(1 for item in sources if bool(item.get("is_active")))
+    paused_count = max(0, len(sources) - active_count)
+    text_lines.append(f"✅ 监听中：{active_count}  |  ⏸️ 已暂停：{paused_count}\n")
 
     for source in sources_page:
         source_id = int(source["id"])
@@ -452,14 +358,11 @@ def generate_source_list_message(
         failed = int(counts.get("failed", 0))
         total = int(counts.get("total", 0))
         last_msg_id = int(source.get('last_message_id') or 0)
-        origin = db.clone_origin(source_id)
-        cursor_text = (f"旧记录 {last_msg_id}，下次克隆默认从头重扫" if origin is None
-                       else f"历史起点 {origin}，断点 {last_msg_id}")
 
         text_lines.append(
             f"{status_icon} {title}\n"
             f"   {mode_text}\n"
-            f"   📊 {cursor_text}\n"
+            f"   📊 最后同步: 消息 {last_msg_id}\n"
         )
 
         toggle_label = "⏸️ 暂停监听" if source.get("is_active") else "▶️ 开始监听"
@@ -487,6 +390,13 @@ def generate_source_list_message(
     if nav:
         buttons.append(nav)
 
+    buttons.append(
+        [
+            Button.inline("✅ 开启全部监听", b"src:allon"),
+            Button.inline("⏸️ 全部暂停监听", b"src:alloff"),
+        ]
+    )
+    buttons.append([Button.inline("🚀 一键补齐并开启全部监听", b"src:bulkresume")])
     buttons.append([Button.inline("🔄 刷新列表", f"src:refresh:{page}".encode("utf-8"))])
     return "\n".join(text_lines).strip(), buttons
 
@@ -653,14 +563,13 @@ def _help_text() -> str:
     return (
         "管理方式：\n"
         "- 推荐：使用输入框下方的菜单键盘（/start 或 /menu）\n"
-        "- 账号登录：菜单中选择“账号登录”打开手机号安全面板；/login 保留二维码登录\n"
-        "- 验证码及可选两步验证只在 Mini App 面板中输入，不要发送给 Bot\n"
-        "- 频道列表里可：暂停/恢复监听、点击“克隆”（历史下载），克隆完成自动切换监听\n"
+        "- 账号管理：菜单中选择“账号管理”，支持扫码登录、手机号验证码登录、切换账号\n"
+        "- 频道列表里可：暂停/恢复监听、一键开启全部监听、一键补齐并开启全部监听、点击“克隆”（历史下载），克隆完成自动切换监听\n"
         "- 超级群组列表：保存群组快捷记录，一键重新拉取话题并选择加入工作列表\n"
         "- 兼容：仍支持文本命令（不推荐）\n"
         "\n"
         "文本命令：\n"
-        "/login   # 生成扫码登录二维码\n"
+        "/login   # 对当前激活账号生成扫码登录二维码\n"
         "/addchannel <频道用户名/链接/ID>\n"
         "/addgroup <群组用户名/链接/ID> [可选关键词过滤]\n"
         "/sources  # 显示频道列表（带按钮）\n"
@@ -691,21 +600,126 @@ async def main_async() -> None:
     Path("sessions").mkdir(parents=True, exist_ok=True)
 
     db = Database()
+    try:
+        db.refresh_download_source_last_message_from_groups()
+    except Exception:
+        pass
 
-    user_client = TelegramClient("sessions/user_session", int(api_id), str(api_hash), proxy=proxy)
+    def _now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def _is_placeholder_account_label(label: Optional[str]) -> bool:
+        text = (label or "").strip()
+        if not text:
+            return True
+        return text in {"迁移账号", "默认账号"} or text.startswith("新账号")
+
+    def _build_account_label(*, label: Optional[str], phone: Optional[str], username: Optional[str], user_id: Optional[int]) -> str:
+        custom = (label or "").strip()
+        if custom and not _is_placeholder_account_label(custom):
+            return custom
+        if phone:
+            phone_text = str(phone).strip()
+            if phone_text:
+                return phone_text if phone_text.startswith("+") else f"+{phone_text}"
+        if username:
+            return f"@{username}"
+        if user_id:
+            return f"user_{int(user_id)}"
+        return custom or "未命名账号"
+
+    def _build_display_name_from_me(me: Any) -> str:
+        first = str(getattr(me, "first_name", "") or "").strip()
+        last = str(getattr(me, "last_name", "") or "").strip()
+        full = " ".join(part for part in [first, last] if part).strip()
+        if full:
+            return full
+        username = str(getattr(me, "username", "") or "").strip()
+        if username:
+            return f"@{username}"
+        phone = str(getattr(me, "phone", "") or "").strip()
+        if phone:
+            return phone if phone.startswith("+") else f"+{phone}"
+        user_id = int(getattr(me, "id", 0) or 0)
+        return f"user_{user_id}" if user_id > 0 else "未命名账号"
+
+    def _session_base_path(session_name: str) -> str:
+        return str((Path("sessions") / str(session_name)).as_posix())
+
+    def _session_file_path(session_name: str) -> Path:
+        return Path("sessions") / f"{str(session_name)}.session"
+
+    def _build_user_client_for_account(account: dict) -> TelegramClient:
+        session_name = str(account.get("session_name") or "user_session")
+        return TelegramClient(_session_base_path(session_name), int(api_id), str(api_hash), proxy=build_proxy())
+
+    def _bootstrap_accounts() -> dict:
+        accounts = db.list_tg_accounts()
+        if not accounts:
+            has_legacy_session = _session_file_path("user_session").exists()
+            account_id = db.create_tg_account(
+                label="迁移账号" if has_legacy_session else "默认账号",
+                session_name="user_session",
+                is_active=True,
+                status="new",
+                status_message="等待登录",
+            )
+            account = db.get_tg_account(account_id)
+            if account:
+                return account
+
+        active = db.get_active_tg_account()
+        if active:
+            return active
+
+        accounts = db.list_tg_accounts()
+        if accounts:
+            first = accounts[0]
+            db.set_active_tg_account(int(first["id"]))
+            active = db.get_active_tg_account()
+            if active:
+                return active
+            return first
+
+        raise RuntimeError("初始化账号失败：未能创建默认账号")
+
+    active_account = _bootstrap_accounts()
+    user_client = _build_user_client_for_account(active_account)
     bot_client = TelegramClient("sessions/manager_bot", int(api_id), str(api_hash), proxy=proxy)
 
-    initial_user_authorized: Optional[bool] = None
+    await user_client.connect()
     try:
-        await user_client.connect()
-        await user_client(functions.updates.GetStateRequest())
-        initial_user_authorized = True
-    except UnauthorizedError:
-        initial_user_authorized = False
+        user_ready = bool(await user_client.is_user_authorized())
     except Exception:
-        # A failed connection or transient RPC failure is not proof that auth expired.
-        initial_user_authorized = None
-    user_ready = initial_user_authorized is True
+        user_ready = False
+
+    if user_ready:
+        try:
+            me = await user_client.get_me()
+            current = db.get_tg_account(int(active_account["id"])) or active_account
+            db.update_tg_account(
+                int(active_account["id"]),
+                label=_build_account_label(
+                    label=_build_display_name_from_me(me) if _is_placeholder_account_label(current.get("label")) else current.get("label"),
+                    phone=str(getattr(me, "phone", "") or "").strip() or current.get("phone"),
+                    username=str(getattr(me, "username", "") or "").strip() or current.get("username"),
+                    user_id=int(getattr(me, "id", 0) or 0) or current.get("user_id"),
+                ),
+                phone=str(getattr(me, "phone", "") or "").strip() or current.get("phone"),
+                username=str(getattr(me, "username", "") or "").strip() or current.get("username"),
+                user_id=int(getattr(me, "id", 0) or 0) or current.get("user_id"),
+                status="ready",
+                status_message=None,
+            )
+            active_account = db.get_tg_account(int(active_account["id"])) or active_account
+        except Exception:
+            pass
+    else:
+        try:
+            db.update_tg_account(int(active_account["id"]), status="offline", status_message="未登录")
+            active_account = db.get_tg_account(int(active_account["id"])) or active_account
+        except Exception:
+            pass
 
     await bot_client.start(bot_token=bot_token)
     me = await bot_client.get_me()
@@ -728,6 +742,17 @@ async def main_async() -> None:
         runtime_started = True
 
     upload_tasks: Dict[int, asyncio.Task] = {}
+    bulk_resume_task: Optional[asyncio.Task] = None
+    bulk_resume_state: Dict[str, Any] = {
+        "running": False,
+        "done": 0,
+        "total": 0,
+        "success": 0,
+        "skipped": 0,
+        "failed": 0,
+        "current_title": "",
+        "started_at": 0.0,
+    }
 
     pending: Dict[int, PendingState] = {}
     topic_page_size = int(_env_int("BOT_TOPIC_PAGE_SIZE", 10) or 10)
@@ -737,362 +762,147 @@ async def main_async() -> None:
     source_list_page_by_user: Dict[int, int] = {}
     user_state_lock = asyncio.Lock()
     qr_states: Dict[int, QrLoginState] = {}
-    login_requests: Dict[str, dict] = {}
-    login_request_by_admin: Dict[int, str] = {}
-    configured_webapp_url = (_env_str("BOT_WEBAPP_URL", "") or "").strip().rstrip("/")
-    webapp_url = configured_webapp_url if _is_secure_webapp_url(configured_webapp_url) else ""
-    if configured_webapp_url and not webapp_url:
-        logging.getLogger(__name__).warning("BOT_WEBAPP_URL 必须是根路径 HTTPS 地址；安全登录面板已关闭。")
-    webapp_http: Optional[MiniAppHttpServer] = None
-    offline_notified = set()
-    recovery_required = False
-    shutting_down = False
-    login_cleanup_admins = set()
-    login_issuing_admins = set()
+    session_offline_notified = False
 
-    def _can_dispatch(owner: DownloaderRuntime) -> bool:
-        return (not shutting_down and not recovery_required and user_ready and runtime_started
-                and owner is runtime and owner.accepting
-                and not any(item["phase"] in _SWITCH_PHASES for item in login_requests.values()))
+    def _current_account_name() -> str:
+        return _build_account_label(
+            label=active_account.get("label") if active_account else None,
+            phone=active_account.get("phone") if active_account else None,
+            username=active_account.get("username") if active_account else None,
+            user_id=int(active_account.get("user_id") or 0) if active_account else None,
+        )
 
-    def _clear_offline_notices() -> None:
-        offline_notified.clear()
-        for reference, attempt in list(login_requests.items()):
-            if attempt["kind"] == "notice":
-                login_requests.pop(reference)
-                if login_request_by_admin.get(attempt["admin_id"]) == reference:
-                    login_request_by_admin.pop(attempt["admin_id"])
+    async def _refresh_active_account_from_db() -> None:
+        nonlocal active_account
+        if not active_account:
+            return
+        latest = db.get_tg_account(int(active_account["id"]))
+        if latest:
+            active_account = latest
 
-    def _login_inline_buttons(*, can_refresh: bool = True, allow_switch: bool = False) -> List[List[Button]]:
-        row: List[Button] = [Button.inline("🔳 扫码登录", b"login:qr")]
-        if allow_switch:
-            row.append(Button.inline("🔁 切换账号", b"login:switch"))
+    async def _sync_active_account_profile(*, mark_login: bool = False) -> Optional[dict]:
+        nonlocal active_account
+        if not active_account:
+            return None
+        account_id = int(active_account["id"])
+        try:
+            await _ensure_user_connected()
+            if not await user_client.is_user_authorized():
+                payload = {
+                    "status": "offline",
+                    "status_message": "未登录",
+                }
+                if mark_login:
+                    payload["last_logout_at"] = _now_iso()
+                db.update_tg_account(account_id, **payload)
+                active_account = db.get_tg_account(account_id) or active_account
+                return None
+            me = await user_client.get_me()
+            current = db.get_tg_account(account_id) or active_account
+            display_name = _build_display_name_from_me(me)
+            fields = {
+                "phone": str(getattr(me, "phone", "") or "").strip() or current.get("phone"),
+                "username": str(getattr(me, "username", "") or "").strip() or current.get("username"),
+                "user_id": int(getattr(me, "id", 0) or 0) or current.get("user_id"),
+                "status": "ready",
+                "status_message": None,
+            }
+            if _is_placeholder_account_label(current.get("label")):
+                fields["label"] = display_name
+            if mark_login:
+                fields["last_login_at"] = _now_iso()
+            db.update_tg_account(account_id, **fields)
+            active_account = db.get_tg_account(account_id) or active_account
+            return active_account
+        except Exception as e:
+            db.update_tg_account(account_id, status="error", status_message=str(e))
+            active_account = db.get_tg_account(account_id) or active_account
+            return None
+
+    async def _disconnect_user_client() -> None:
+        try:
+            if user_client.is_connected():
+                await user_client.disconnect()
+        except Exception:
+            pass
+
+    async def _replace_user_client_for_account(account: dict) -> None:
+        nonlocal user_client, active_account
+        await _disconnect_user_client()
+        db.set_active_tg_account(int(account["id"]))
+        active_account = db.get_active_tg_account() or account
+        user_client = _build_user_client_for_account(active_account)
+        await user_client.connect()
+
+    async def _switch_active_account(account_id: int) -> bool:
+        nonlocal session_offline_notified
+        target = db.get_tg_account(int(account_id))
+        if not target:
+            raise RuntimeError("账号不存在")
+
+        async with user_state_lock:
+            await _replace_user_client_for_account(target)
+            ok = await _check_user_ready()
+            if ok:
+                await _sync_active_account_profile(mark_login=False)
+            else:
+                db.update_tg_account(int(target["id"]), status="offline", status_message="未登录")
+                await _refresh_active_account_from_db()
+            session_offline_notified = False
+            await _set_user_ready(bool(ok), reason="switch_account", notify=False, force_refresh=True)
+            return bool(ok)
+
+    async def _delete_account_session_files(session_name: str) -> None:
+        base = Path("sessions") / str(session_name)
+        candidates = [
+            base.with_suffix(".session"),
+            base.with_name(base.name + ".session-journal"),
+        ]
+        for path in candidates:
+            try:
+                if path.exists():
+                    path.unlink()
+            except Exception:
+                pass
+
+    def _login_inline_buttons(*, can_refresh: bool = True, show_account_menu: bool = True) -> List[List[Button]]:
+        row: List[Button] = [
+            Button.inline("🔳 扫码登录", b"login:qr"),
+            Button.inline("📱 手机号登录", b"login:phone"),
+        ]
         if can_refresh:
             row.append(Button.inline("🔄 刷新二维码", b"login:refresh"))
-        return [row, [Button.inline("取消", b"login:cancel")]]
+        tail: List[Button] = []
+        if show_account_menu:
+            tail.append(Button.inline("👤 账号管理", b"acct:menu"))
+        tail.append(Button.inline("取消", b"login:cancel"))
+        return [row, tail]
 
     async def _notify_admins(text: str, buttons: Optional[List[List[Button]]] = None) -> None:
         for aid in admin_ids:
             try:
                 await bot_client.send_message(int(aid), text, buttons=buttons)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("管理员通知发送失败：%s", type(exc).__name__)
 
     async def _ensure_user_connected() -> None:
-        if recovery_required or shutting_down:
-            raise RuntimeError("会话恢复或服务关停中")
         if not user_client.is_connected():
             await user_client.connect()
 
-    async def _discard_login_request(reference: str) -> None:
-        attempt = login_requests.pop(reference, None)
-        if not attempt:
-            return
-        if login_request_by_admin.get(int(attempt["admin_id"])) == reference:
-            login_request_by_admin.pop(int(attempt["admin_id"]), None)
-        candidate = attempt.get("client")
-        session_path = attempt.get("session_path")
-        login_cleanup_admins.add(attempt["admin_id"])
-        try:
-            if candidate:
-                await candidate.disconnect()
-        except Exception:
-            logging.getLogger(__name__).warning("候选会话未正常断开")
-        finally:
-            login_cleanup_admins.discard(attempt["admin_id"])
-            if session_path:
-                _remove_session_files(Path(str(session_path) + ".session"))
-
-    async def _issue_login_request(admin_id: int, chat_id: int, *, kind: str = "phone") -> str:
-        if admin_id in login_cleanup_admins or admin_id in login_issuing_admins:
-            raise PublicLoginError("上一次登录正在清理，请稍后再试。")
-        login_issuing_admins.add(admin_id)
-        try:
-            return await _replace_login_request(admin_id, chat_id, kind)
-        finally:
-            login_issuing_admins.discard(admin_id)
-
-    async def _replace_login_request(admin_id: int, chat_id: int, kind: str) -> str:
-        if recovery_required or shutting_down:
-            raise PublicLoginError("登录暂不可用，请检查服务和会话恢复状态。")
-        previous = login_request_by_admin.get(int(admin_id))
-        if previous:
-            active = login_requests.get(previous)
-            if active and active.get("phase") in _BUSY_LOGIN_PHASES:
-                raise PublicLoginError("当前登录步骤正在处理，请稍候再试。")
-            if active and active.get("kind") == "qr":
-                if not await _cancel_qr_state(int(admin_id)):
-                    raise PublicLoginError("账号切换正在完成，请稍候再试。")
-            else:
-                await _discard_login_request(previous)
-        if shutting_down or recovery_required:
-            raise PublicLoginError("登录暂不可用，请稍后再试。")
-        reference = secrets.token_urlsafe(24)
-        login_requests[reference] = {
-            "reference": reference, "admin_id": int(admin_id), "chat_id": int(chat_id),
-            "created_at": time.time(), "status": "等待在安全面板中登录", "phase": "phone",
-            "client": None, "phone": None, "phone_code_hash": None, "session_path": None, "kind": kind,
-        }
-        login_request_by_admin[int(admin_id)] = reference
-        return reference
-
-    async def _promote_candidate(attempt: dict) -> None:
-        nonlocal user_client, runtime, runtime_started, user_ready, recovery_required
-        candidate = attempt.get("client")
-        session_path = str(attempt.get("session_path") or "")
-        if login_requests.get(attempt.get("reference")) is not attempt:
-            raise PublicLoginError("登录请求已取消，请重新开始。")
-        try:
-            authorized = bool(candidate and await candidate.is_user_authorized())
-        except Exception:
-            authorized = False
-        if not authorized:
-            if attempt.get("phase") == "checking_secret":
-                attempt["phase"] = "secret"
-            elif attempt.get("phase") == "checking_code":
-                attempt["phase"] = "code"
-            raise PublicLoginError("登录尚未完成")
-        attempt["phase"] = "promoting"
-        async with user_state_lock:
-            if shutting_down or recovery_required or login_requests.get(attempt.get("reference")) is not attempt:
-                await _discard_login_request(attempt["reference"])
-                raise PublicLoginError("登录请求已取消，请重新开始。")
-            active_path = Path("sessions/user_session.session")
-            backup_path = Path("sessions/user_session.rollback_" + secrets.token_hex(8) + ".session")
-            staged_path = Path("sessions/user_session.candidate_" + secrets.token_hex(8) + ".session")
-            restore_path = Path("sessions/user_session.restore_" + secrets.token_hex(8) + ".session")
-            previous = user_client
-            replacement: Optional[TelegramClient] = None
-            replacement_runtime: Optional[DownloaderRuntime] = None
-            previous_ready = user_ready
-            install_started = False
-            keep_backup = False
-            attempt["switch_task"] = asyncio.current_task()
-            try:
-                await candidate.disconnect()
-                attempt["client"] = None
-                _copy_session_files(Path(session_path + ".session"), staged_path)
-                user_ready = False
-                if runtime_started:
-                    await runtime.stop()
-                    runtime_started = False
-                await previous.disconnect()
-                _copy_session_files(active_path, backup_path)
-                install_started = True
-                keep_backup = True
-                _install_session_files(staged_path, active_path)
-                replacement = TelegramClient("sessions/user_session", int(api_id), str(api_hash), proxy=proxy)
-                await replacement.connect()
-                if not await replacement.is_user_authorized():
-                    raise RuntimeError("candidate session not authorized")
-                if shutting_down:
-                    raise asyncio.CancelledError()
-                replacement_runtime = DownloaderRuntime(replacement, downloader_cfg, db, drive)
-                replacement_runtime.refresh_sources_cache(force=True)
-                replacement_runtime.start()
-                user_client = replacement
-                runtime = replacement_runtime
-                runtime_started = True
-                user_ready = True
-                _clear_offline_notices()
-                keep_backup = False
-            except (Exception, asyncio.CancelledError) as failure:
-                attempt["phase"] = "rolling_back"
-                if replacement_runtime:
-                    try:
-                        await replacement_runtime.stop()
-                    except Exception:
-                        logging.getLogger(__name__).exception("候选监听未正常停止")
-                try:
-                    if replacement is not None:
-                        await replacement.disconnect()
-                    if install_started:
-                        # 回滚也从副本安装；任何一步失败都保留完整原始备份。
-                        _copy_session_files(backup_path, restore_path)
-                        _install_session_files(restore_path, active_path)
-                        keep_backup = False
-                except (Exception, asyncio.CancelledError):
-                    recovery_required = True
-                    keep_backup = True
-                    logging.getLogger(__name__).exception("会话回滚失败，已暂停自动连接，请检查备份 %s", backup_path)
-                if (previous_ready and not user_ready and not recovery_required and not shutting_down
-                        and not isinstance(failure, asyncio.CancelledError)):
-                    try:
-                        if await _check_user_ready() is not True:
-                            raise RuntimeError("原会话未确认在线")
-                        if shutting_down:
-                            raise asyncio.CancelledError()
-                        runtime.refresh_sources_cache(force=True)
-                        runtime.start()
-                        runtime_started = True
-                        user_ready = True
-                    except (Exception, asyncio.CancelledError):
-                        keep_backup = install_started
-                        runtime_started = False
-                        logging.getLogger(__name__).exception("原会话监听未恢复，等待重新检查")
-                if isinstance(failure, asyncio.CancelledError):
-                    raise
-                if recovery_required:
-                    raise PublicLoginError("会话回滚失败，已暂停连接，请管理员检查备份。") from None
-                if not user_ready:
-                    raise PublicLoginError("切换失败，尚未确认原账号在线，请检查账号状态。") from None
-                raise PublicLoginError("切换失败，原账号已重新连接；中断的克隆需手动继续。") from None
-            finally:
-                _remove_session_files(restore_path)
-                _remove_session_files(staged_path)
-                if not keep_backup:
-                    _remove_session_files(backup_path)
-                await _discard_login_request(attempt["reference"])
-
-    async def _webapp_api(path: str, payload: dict, actor: dict) -> dict:
-        if shutting_down or recovery_required:
-            raise PublicLoginError("登录暂不可用，请检查服务和会话恢复状态。")
-        reference = payload.get("ref")
-        attempt = login_requests.get(reference) if isinstance(reference, str) else None
-        if not attempt or int(attempt["admin_id"]) != int(actor["id"]):
-            raise PublicLoginError("登录请求不存在或已过期，请重新开始。")
-        if time.time() - float(attempt["created_at"]) > 600:
-            if attempt["phase"] not in _SWITCH_PHASES:
-                await _discard_login_request(reference)
-            raise PublicLoginError("登录请求不存在或已过期，请重新开始。")
-        if path == "/api/login/start":
-            phone = payload.get("phone")
-            if attempt["phase"] != "phone" or not isinstance(phone, str) or not re.fullmatch(r"\+[1-9]\d{5,14}", phone.strip()):
-                raise PublicLoginError("请输入包含国家/地区代码的有效手机号")
-            attempt.update(phase="starting", kind="phone")
-            session_name = "sessions/login_" + secrets.token_hex(18)
-            candidate = TelegramClient(session_name, int(api_id), str(api_hash), proxy=proxy)
-            attempt.update(client=candidate, session_path=session_name)
-            try:
-                async with _quiet_telethon_auth_logs():
-                    await candidate.connect()
-                    _restrict_session_file_permissions(session_name)
-                    sent = await candidate.send_code_request(phone.strip())
-            except Exception:
-                try:
-                    await candidate.disconnect()
-                except Exception:
-                    pass
-                _remove_session_files(Path(session_name + ".session"))
-                if login_requests.get(reference) is attempt:
-                    attempt.update(client=None, session_path=None, phase="phone")
-                raise PublicLoginError("验证码发送失败，请检查手机号或稍后重试") from None
-            if login_requests.get(reference) is not attempt:
-                try:
-                    await candidate.disconnect()
-                except Exception:
-                    pass
-                _remove_session_files(Path(session_name + ".session"))
-                raise PublicLoginError("登录请求已取消，请重新开始。")
-            attempt.update(client=candidate, phone=phone.strip(), phone_code_hash=sent.phone_code_hash,
-                           session_path=session_name, phase="code", status="验证码已发送")
-            return {"status": "code", "message": "验证码已发送。"}
-        if path == "/api/login/code":
-            code = payload.get("code")
-            if attempt["phase"] != "code" or not isinstance(code, str) or not code.strip() or len(code) > 32:
-                raise PublicLoginError("验证码格式无效或登录状态已过期")
-            attempt["phase"] = "checking_code"
-            try:
-                async with _quiet_telethon_auth_logs():
-                    await attempt["client"].sign_in(phone=attempt["phone"], code=code.strip(),
-                                                      phone_code_hash=attempt["phone_code_hash"])
-            except SessionPasswordNeededError:
-                attempt["phase"] = "secret"
-                attempt["status"] = "需要两步验证"
-                return {"status": "secret", "message": "请输入两步验证密码。"}
-            except Exception:
-                attempt["phase"] = "code"
-                raise PublicLoginError("验证码无效或已过期，请重新开始登录") from None
-            _restrict_session_file_permissions(str(attempt["session_path"]))
-            await _promote_candidate(attempt)
-            if attempt.get("kind") == "phone":
-                try:
-                    await bot_client.send_message(int(attempt["chat_id"]), login_success_text,
-                                                  buttons=_reply_menu_keyboard())
-                except Exception:
-                    pass
-            return {"status": "done", "message": "登录成功。"}
-        if path == "/api/login/secret":
-            secret_value = payload.get("secret")
-            if attempt["phase"] != "secret" or not isinstance(secret_value, str) or not secret_value:
-                raise PublicLoginError("当前登录状态不可验证")
-            attempt["phase"] = "checking_secret"
-            try:
-                async with _quiet_telethon_auth_logs():
-                    await attempt["client"].sign_in(password=secret_value)
-            except Exception:
-                attempt["phase"] = "secret"
-                raise PublicLoginError("两步验证未通过，请确认后重试") from None
-            _restrict_session_file_permissions(str(attempt["session_path"]))
-            await _promote_candidate(attempt)
-            if attempt.get("kind") == "qr":
-                qr_states.pop(int(attempt["admin_id"]), None)
-                try:
-                    await bot_client.send_message(int(attempt["chat_id"]), login_success_text,
-                                                  buttons=_reply_menu_keyboard())
-                except Exception:
-                    pass
-            else:
-                try:
-                    await bot_client.send_message(int(attempt["chat_id"]), login_success_text,
-                                                  buttons=_reply_menu_keyboard())
-                except Exception:
-                    pass
-            return {"status": "done", "message": "登录成功。"}
-        if path == "/api/login/cancel":
-            if attempt["phase"] in _BUSY_LOGIN_PHASES:
-                raise PublicLoginError("登录请求正在处理中，请稍候再取消")
-            if attempt.get("kind") == "qr":
-                if not await _cancel_qr_state(int(attempt["admin_id"])):
-                    raise PublicLoginError("账号切换正在完成，请稍候再试。")
-            else:
-                await _discard_login_request(reference)
-            return {"status": "cancelled", "message": "登录已取消。"}
-        if path == "/api/login/status":
-            return {"status": attempt["phase"], "message": attempt["status"]}
-        raise PublicLoginError("不支持的登录请求")
-
-    async def _check_user_ready() -> Optional[bool]:
+    async def _check_user_ready() -> bool:
         try:
             await _ensure_user_connected()
-            await user_client(functions.updates.GetStateRequest())
-            return True
-        except UnauthorizedError:
-            return False
+            return bool(await user_client.is_user_authorized())
         except Exception:
-            # Transport errors and non-auth RPC failures are indeterminate, not logout.
-            return None
+            return False
 
-    login_success_text = "账号登录成功，已按来源设置启动监听。中断的历史克隆需手动继续。"
-
-    async def _notify_session_auth_lost() -> None:
-        text = "⚠️ 已确认用户账号授权失效。请使用下方按钮重新登录；网络连接异常本身不会触发此提醒。"
-        for admin_id in admin_ids:
-            if admin_id in offline_notified:
-                continue
-            buttons: Any = _login_inline_buttons()
-            reference = None
-            if webapp_url and webapp_http and not login_request_by_admin.get(int(admin_id)):
-                try:
-                    reference = await _issue_login_request(int(admin_id), int(admin_id), kind="notice")
-                    panel_url = f"{webapp_url}/login?ref={urllib.parse.quote(reference)}"
-                    buttons = _webapp_button(panel_url)
-                except PublicLoginError:
-                    pass
-            try:
-                await bot_client.send_message(int(admin_id), text, buttons=buttons)
-                offline_notified.add(admin_id)
-            except Exception:
-                if reference:
-                    await _discard_login_request(reference)
-
-    async def _set_user_ready(ready: bool, *, reason: str, notify: bool = True) -> None:
-        nonlocal user_ready, runtime_started, runtime
-        if ready == user_ready:
-            if not ready and notify:
-                await _notify_session_auth_lost()
+    async def _set_user_ready(ready: bool, *, reason: str, notify: bool = True, force_refresh: bool = False) -> None:
+        nonlocal user_ready, runtime_started, session_offline_notified, runtime
+        state_changed = bool(ready) != bool(user_ready)
+        if (not force_refresh) and (not state_changed):
             return
-        if ready:
+        user_ready = bool(ready)
+        if user_ready:
             try:
                 if runtime_started and getattr(runtime, "_client", None) is not user_client:
                     await runtime.stop()
@@ -1101,27 +911,34 @@ async def main_async() -> None:
                 pass
             if (not runtime_started) or getattr(runtime, "_client", None) is not user_client:
                 runtime = DownloaderRuntime(user_client, downloader_cfg, db, drive)
-            if shutting_down:
-                return
+                runtime.start()
+                runtime_started = True
             runtime.refresh_sources_cache(force=True)
-            runtime.start()
-            runtime_started = True
-            user_ready = True
-            _clear_offline_notices()
-            if notify:
-                await _notify_admins(login_success_text)
+            if active_account:
+                db.update_tg_account(int(active_account["id"]), status="ready", status_message=None)
+                await _refresh_active_account_from_db()
+            if notify and (state_changed or force_refresh):
+                await _notify_admins(f"✅ 当前账号已恢复登录：{_current_account_name()}，可以继续监听/克隆。")
+            session_offline_notified = False
         else:
-            user_ready = False
             if runtime_started:
                 await runtime.stop()
                 runtime_started = False
-            if notify:
-                await _notify_session_auth_lost()
+            if active_account:
+                db.update_tg_account(int(active_account["id"]), status="offline", status_message="未登录")
+                await _refresh_active_account_from_db()
+            if notify and ((not session_offline_notified) or force_refresh):
+                await _notify_admins(
+                    f"⚠️ 当前账号已掉线/未登录：{_current_account_name()}。\n请使用扫码登录或手机号验证码登录恢复。",
+                    buttons=_login_inline_buttons(can_refresh=False),
+                )
+                session_offline_notified = True
 
     def _format_qr_caption(state: QrLoginState) -> str:
         remain = max(0, int(state.expires_at - time.time()))
         return (
-            "🔳 请使用已登录的 Telegram App 扫码确认登录\n"
+            f"🔳 当前账号：{_current_account_name()}\n"
+            "请使用已登录的 Telegram App 扫码确认登录\n"
             f"⏳ 二维码剩余时间：{remain} 秒\n"
             "如已过期请点击“刷新二维码”"
         )
@@ -1134,140 +951,128 @@ async def main_async() -> None:
         img.save(buf, format="PNG")
         return buf.getvalue()
 
-    async def _cancel_qr_state(admin_id: int) -> bool:
-        reference = login_request_by_admin.get(int(admin_id))
-        attempt = login_requests.get(reference) if reference else None
-        if attempt and attempt.get("phase") in _BUSY_LOGIN_PHASES:
-            return False
+    async def _cancel_qr_state(admin_id: int) -> None:
         state = qr_states.pop(int(admin_id), None)
         if not state:
-            if attempt and attempt.get("kind") == "qr":
-                await _discard_login_request(reference)
-            return True
-        if state.status == "promoting":
-            qr_states[int(admin_id)] = state
-            return False
+            return
         if state.task and (not state.task.done()):
             state.task.cancel()
-            await asyncio.gather(state.task, return_exceptions=True)
         state.status = "cancelled"
-        if state.reference:
-            await _discard_login_request(state.reference)
-        return True
 
     async def _start_qr_login(admin_id: int, chat_id: int, *, force: bool = False) -> None:
-        if user_ready and not force:
-            await bot_client.send_message(
-                int(chat_id), "当前账号已登录。\n如需切换账号，请点击“切换账号”。",
-                buttons=_login_inline_buttons(allow_switch=True),
-            )
-            return
-        if not await _cancel_qr_state(int(admin_id)):
-            await bot_client.send_message(int(chat_id), "扫码登录已进入切换阶段，请稍候查看状态。")
-            return
-        try:
-            reference = await _issue_login_request(admin_id, chat_id, kind="qr")
-        except PublicLoginError as exc:
-            await bot_client.send_message(int(chat_id), str(exc))
-            return
-        attempt = login_requests[reference]
-        session_name = "sessions/login_qr_" + secrets.token_hex(18)
-        candidate = TelegramClient(session_name, int(api_id), str(api_hash), proxy=proxy)
-        attempt.update(client=candidate, session_path=session_name, phase="qr_start", status="正在准备二维码")
-        try:
-            async with _quiet_telethon_auth_logs():
-                await candidate.connect()
-                _restrict_session_file_permissions(session_name)
-                qr = await candidate.qr_login()
-        except Exception:
-            await _discard_login_request(reference)
-            await bot_client.send_message(int(chat_id), "生成登录二维码失败，请稍后重试。", buttons=_reply_menu_keyboard())
-            return
-        if login_requests.get(reference) is not attempt:
-            await candidate.disconnect()
-            return
-        attempt.update(phase="qr_wait", status="等待扫码确认")
-        expires = getattr(qr, "expires", None)
-        if isinstance(expires, datetime):
-            if expires.tzinfo is None:
-                expires = expires.replace(tzinfo=timezone.utc)
-            expires_ts = float(expires.timestamp())
-        else:
-            expires_ts = float(time.time() + 120)
-        state = QrLoginState(admin_id=int(admin_id), chat_id=int(chat_id), qr=qr,
-                             qr_url=str(qr.url), expires_at=expires_ts, started_at=time.time(), reference=reference)
-        qr_states[int(admin_id)] = state
-        try:
-            image = io.BytesIO(_build_qr_png_bytes(state.qr_url))
-            image.name = "qr.png"
-            msg = await bot_client.send_file(int(chat_id), file=image, caption=_format_qr_caption(state),
-                                             buttons=_login_inline_buttons(allow_switch=user_ready), force_document=False)
-            state.message_id = int(getattr(msg, "id", 0) or 0) or None
-        except Exception:
-            qr_states.pop(int(admin_id), None)
-            await _discard_login_request(reference)
-            await bot_client.send_message(int(chat_id), "生成登录二维码失败，请稍后重试。", buttons=_reply_menu_keyboard())
-            return
-        if login_requests.get(reference) is not attempt:
-            return
+        nonlocal session_offline_notified
+        async with user_state_lock:
+            if user_ready and not force:
+                await bot_client.send_message(
+                    int(chat_id),
+                    "当前激活账号已登录。\n如需登录其他账号，请先进入“账号管理”中新建或切换账号。",
+                    buttons=[[Button.inline("👤 打开账号管理", b"acct:menu")]],
+                )
+                return
+            await _cancel_qr_state(int(admin_id))
+            await _ensure_user_connected()
 
-        async def _wait() -> None:
             try:
-                async with _quiet_telethon_auth_logs():
-                    await qr.wait()
-                state.status = "promoting"
-                _restrict_session_file_permissions(str(attempt["session_path"]))
-                await _promote_candidate(attempt)
-                state.status = "success"
-                try:
-                    await bot_client.send_message(int(chat_id), login_success_text,
-                                                  buttons=_reply_menu_keyboard())
-                except Exception:
-                    pass
-                qr_states.pop(int(admin_id), None)
-            except SessionPasswordNeededError:
-                attempt["phase"] = "secret"
-                attempt["status"] = "需要两步验证"
-                state.status = "need_secret"
-                if webapp_url:
-                    await bot_client.send_message(int(chat_id), "请在安全登录面板完成两步验证。",
-                        buttons=_webapp_button(f"{webapp_url}/login?ref={urllib.parse.quote(reference)}&flow=secret"))
-                else:
-                    await bot_client.send_message(int(chat_id), "两步验证面板尚未配置，请联系管理员完成 HTTPS 配置。")
-            except asyncio.TimeoutError:
-                state.status = "expired"
-                await bot_client.send_message(int(chat_id), "二维码已过期，请点击“刷新二维码”。",
-                                             buttons=_login_inline_buttons(allow_switch=user_ready))
-                qr_states.pop(int(admin_id), None)
-                await _discard_login_request(reference)
-            except asyncio.CancelledError:
-                state.status = "cancelled"
-                await _discard_login_request(reference)
-                raise
-            except PublicLoginError as exc:
-                state.status = "error"
-                qr_states.pop(int(admin_id), None)
-                await _discard_login_request(reference)
-                await bot_client.send_message(int(chat_id), str(exc), buttons=_reply_menu_keyboard())
-            except Exception:
-                state.status = "error"
-                await bot_client.send_message(int(chat_id), "扫码登录失败，请重新开始登录。",
-                                             buttons=_login_inline_buttons(allow_switch=user_ready))
-                qr_states.pop(int(admin_id), None)
-                await _discard_login_request(reference)
+                qr = await user_client.qr_login()
+            except Exception as e:
+                await bot_client.send_message(
+                    int(chat_id),
+                    f"❌ 生成登录二维码失败：{e}",
+                    buttons=_reply_menu_keyboard(),
+                )
+                return
+            expires = getattr(qr, "expires", None)
+            if isinstance(expires, datetime):
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=timezone.utc)
+                expires_ts = float(expires.timestamp())
+            else:
+                expires_ts = float(time.time() + 120)
 
-        state.task = asyncio.create_task(_wait())
+            state = QrLoginState(
+                admin_id=int(admin_id),
+                chat_id=int(chat_id),
+                qr=qr,
+                qr_url=str(qr.url),
+                expires_at=float(expires_ts),
+                started_at=float(time.time()),
+            )
+            qr_states[int(admin_id)] = state
+
+            try:
+                png_bytes = _build_qr_png_bytes(state.qr_url)
+            except Exception as e:
+                await bot_client.send_message(
+                    int(chat_id),
+                    f"❌ 生成二维码失败：{e}",
+                    buttons=_reply_menu_keyboard(),
+                )
+                qr_states.pop(int(admin_id), None)
+                return
+            qr_buf = io.BytesIO(png_bytes)
+            qr_buf.name = "qr.png"
+            msg = await bot_client.send_file(
+                int(chat_id),
+                file=qr_buf,
+                caption=_format_qr_caption(state),
+                buttons=_login_inline_buttons(),
+                force_document=False,
+            )
+            state.message_id = int(getattr(msg, "id", 0) or 0) or None
+
+            async def _wait() -> None:
+                try:
+                    await qr.wait()
+                    state.status = "success"
+                    await _sync_active_account_profile(mark_login=True)
+                    await _set_user_ready(True, reason="qr_login", notify=True, force_refresh=True)
+                    await bot_client.send_message(
+                        int(chat_id),
+                        f"✅ 扫码登录成功，当前账号：{_current_account_name()}。",
+                        buttons=_reply_menu_keyboard(),
+                    )
+                    qr_states.pop(int(admin_id), None)
+                except SessionPasswordNeededError:
+                    state.status = "need_password"
+                    pending[int(admin_id)] = PendingTextInput(kind="qr_2fa")
+                    await bot_client.send_message(
+                        int(chat_id),
+                        "🔐 检测到 2FA 密码，请直接发送密码完成登录。",
+                        buttons=_reply_menu_keyboard(),
+                    )
+                except asyncio.TimeoutError:
+                    state.status = "expired"
+                    await bot_client.send_message(
+                        int(chat_id),
+                        "⚠️ 二维码已过期，请点击“刷新二维码”。",
+                        buttons=_login_inline_buttons(),
+                    )
+                    qr_states.pop(int(admin_id), None)
+                except asyncio.CancelledError:
+                    state.status = "cancelled"
+                except Exception as e:
+                    state.status = "error"
+                    state.error = str(e)
+                    await bot_client.send_message(
+                        int(chat_id),
+                        f"❌ 扫码登录失败：{e}",
+                        buttons=_login_inline_buttons(),
+                    )
+                    qr_states.pop(int(admin_id), None)
+
+            state.task = asyncio.create_task(_wait())
+            session_offline_notified = False
 
     async def _notify_need_login(event, *, alert: bool = False) -> None:
         try:
             if hasattr(event, "answer"):
-                await event.answer("账号未登录，请先扫码登录", alert=alert)
+                await event.answer("当前账号未登录，请先扫码或手机号登录", alert=alert)
         except Exception:
             pass
         try:
             await event.reply(
-                "账号未登录，请先扫码登录。",
-                buttons=_login_inline_buttons(),
+                f"当前账号未登录：{_current_account_name()}。\n请先扫码登录或使用手机号验证码登录。",
+                buttons=_login_inline_buttons(can_refresh=False),
             )
         except Exception:
             pass
@@ -1275,43 +1080,26 @@ async def main_async() -> None:
     async def _session_watchdog() -> None:
         interval = float(_env_float("BOT_USER_SESSION_CHECK_INTERVAL", 15.0))
         interval = max(5.0, float(interval))
+        last_state = user_ready
         while True:
             await asyncio.sleep(interval)
-            async with user_state_lock:
-                if recovery_required or shutting_down:
-                    continue
-                try:
-                    authorization = await _check_user_ready()
-                    if authorization is not None:
-                        await _set_user_ready(authorization, reason="watchdog", notify=True)
-                except Exception:
-                    logging.getLogger(__name__).exception("监听状态更新失败，等待下一轮检查")
+            try:
+                ok = await _check_user_ready()
+            except Exception:
+                ok = False
+            if ok != last_state:
+                await _set_user_ready(bool(ok), reason="watchdog", notify=True)
+            last_state = ok
 
-    async def _expire_login_requests() -> None:
-        while True:
-            await asyncio.sleep(30)
-            cutoff = time.time() - 600
-            for reference, attempt in list(login_requests.items()):
-                if float(attempt["created_at"]) >= cutoff:
-                    continue
-                if attempt.get("phase") in _SWITCH_PHASES:
-                    continue
-                state = qr_states.get(int(attempt["admin_id"]))
-                if state and state.status == "promoting":
-                    continue
-                if state:
-                    if not await _cancel_qr_state(int(attempt["admin_id"])):
-                        continue
-                else:
-                    await _discard_login_request(reference)
-                if login_requests.get(reference) is not None or login_request_by_admin.get(int(attempt["admin_id"])):
-                    continue
-                if attempt.get("kind") != "notice":
-                    try:
-                        await bot_client.send_message(int(attempt["chat_id"]), "登录请求已超时，当前账号未更改。",
-                                                      buttons=_login_inline_buttons(allow_switch=user_ready))
-                    except Exception:
-                        pass
+    if not user_ready:
+        await _notify_admins(
+            f"⚠️ 当前账号未登录：{_current_account_name()}。\n请在 Bot 中扫码登录或使用手机号验证码登录。",
+            buttons=_login_inline_buttons(can_refresh=False),
+        )
+        session_offline_notified = True
+
+    watchdog_task = asyncio.create_task(_session_watchdog())
+    drive_watchdog = asyncio.create_task(drive.watch())
 
     def is_admin(user_id: Optional[int]) -> bool:
         return user_id is not None and int(user_id) in admin_ids
@@ -1334,8 +1122,6 @@ async def main_async() -> None:
         # 根据状态显示不同的标题
         if status == "done":
             lines = [f"✅ 克隆完成: {title}"]
-        elif status == "partial":
-            lines = [f"⚠️ 扫描结束，仍有 {prog.get('isolated_count', 0)} 组已隔离：{title}"]
         elif status == "cancelled":
             lines = [f"⏹️ 克隆已取消: {title}"]
         elif status == "failed":
@@ -1352,9 +1138,7 @@ async def main_async() -> None:
             lines.append(f"📍 当前进度: 消息 {current_msg_id}")
 
         # 进度：不再展示“遍历消息数”，仅展示媒体组完成数量（以 rclone 上传完成为准）
-        if status == "partial":
-            lines.append(f"📊 成功 {groups_done} 组，隔离组未计入成功数")
-        elif status in ("done", "cancelled", "failed"):
+        if status in ("done", "cancelled", "failed"):
             if groups_done > 0:
                 lines.append(f"📊 进度: 已完成（共 {groups_done} 个媒体组）")
             else:
@@ -1378,6 +1162,11 @@ async def main_async() -> None:
     def _build_status_text() -> str:
         sources_all = db.list_download_sources(active_only=False)
         sources_active = db.list_download_sources(active_only=True)
+        accounts = []
+        try:
+            accounts = db.list_tg_accounts()
+        except Exception:
+            accounts = []
         forum_groups = []
         try:
             forum_groups = db.list_forum_groups()
@@ -1424,7 +1213,9 @@ async def main_async() -> None:
 
         lines: List[str] = [
             "📈 状态",
-            f"- 账号：{'已登录' if user_ready else '未登录'}",
+            f"- 当前账号：{_current_account_name()}",
+            f"- 账号状态：{'已登录' if user_ready else '未登录'}",
+            f"- 已保存账号：{len(accounts)}",
             f"- 来源：{len(sources_all)}（启用 {len(sources_active)}）",
             f"- 超级群组记录：{len(forum_groups)}",
             f"- 已下载记录：{total_downloaded} 组，下载失败：{total_failed} 组",
@@ -1433,6 +1224,14 @@ async def main_async() -> None:
             lines.append(f"- 尚未确认上传：{pending_uploads} 组（其中上传失败 {upload_failures} 组）")
         if upload_q is not None:
             lines.append(f"- 待上传队列：{upload_q}")
+        if bool(bulk_resume_state.get("running")):
+            lines.append(
+                "- 批量补齐：进行中 "
+                f"({int(bulk_resume_state.get('done') or 0)}/{int(bulk_resume_state.get('total') or 0)})"
+            )
+            current_title = str(bulk_resume_state.get("current_title") or "").strip()
+            if current_title:
+                lines.append(f"- 当前处理：{current_title}")
         if cloning_lines:
             lines.append("")
             lines.append("📦 正在克隆：")
@@ -1443,6 +1242,282 @@ async def main_async() -> None:
             lines.append("- 当前无克隆任务")
 
         return "\n".join(lines)
+
+    def _build_account_menu_text(extra: Optional[str] = None) -> str:
+        accounts = db.list_tg_accounts()
+        lines: List[str] = [
+            "👤 账号管理",
+            f"- 当前激活账号：{_current_account_name()}",
+            f"- 当前状态：{'已登录' if user_ready else '未登录'}",
+            f"- 已保存账号：{len(accounts)}",
+            "",
+            "账号列表：",
+        ]
+        for account in accounts:
+            name = _build_account_label(
+                label=account.get("label"),
+                phone=account.get("phone"),
+                username=account.get("username"),
+                user_id=int(account.get("user_id") or 0) or None,
+            )
+            status_text = "已登录" if str(account.get("status") or "") == "ready" else "未登录"
+            tail = str(account.get("phone") or "").strip()
+            if not tail:
+                username = str(account.get("username") or "").strip()
+                tail = f"@{username}" if username else str(account.get("session_name") or "")
+            prefix = "👉" if bool(account.get("is_active")) else "  "
+            lines.append(f"{prefix} [{int(account['id'])}] {name} | {status_text} | {tail}")
+            message = str(account.get("status_message") or "").strip()
+            if message:
+                lines.append(f"    {message}")
+        lines.append("")
+        if extra:
+            lines.append(extra)
+        elif user_ready:
+            lines.append("如需登录新账号，请先点击“新建账号”，再对当前激活账号执行登录。")
+        else:
+            lines.append("当前激活账号未登录，可直接使用下方按钮完成登录。")
+        return "\n".join(lines)
+
+    def _build_account_menu_buttons() -> List[List[Button]]:
+        rows: List[List[Button]] = [
+            [Button.inline("🔄 刷新", b"acct:menu"), Button.inline("➕ 新建账号", b"acct:new")],
+        ]
+        if not user_ready:
+            rows.append(
+                [
+                    Button.inline("🔳 扫码登录当前账号", b"login:qr"),
+                    Button.inline("📱 手机号登录当前账号", b"login:phone"),
+                ]
+            )
+        else:
+            rows.append([Button.inline("📌 当前账号已登录", b"acct:noop")])
+
+        for account in db.list_tg_accounts():
+            name = _truncate_button_text(
+                _build_account_label(
+                    label=account.get("label"),
+                    phone=account.get("phone"),
+                    username=account.get("username"),
+                    user_id=int(account.get("user_id") or 0) or None,
+                ),
+                18,
+            )
+            account_id = int(account["id"])
+            if bool(account.get("is_active")):
+                rows.append([Button.inline(f"👉 当前：{name}", b"acct:noop")])
+            else:
+                rows.append(
+                    [
+                        Button.inline(f"切换：{name}", f"acct:switch:{account_id}".encode("utf-8")),
+                        Button.inline(f"删除：{name}", f"acct:delask:{account_id}".encode("utf-8")),
+                    ]
+                )
+
+        rows.append([Button.inline("返回菜单", b"acct:close")])
+        return rows
+
+    async def _show_account_menu(event, *, extra: Optional[str] = None, edit: bool = False) -> None:
+        text = _build_account_menu_text(extra=extra)
+        buttons = _build_account_menu_buttons()
+        if edit and hasattr(event, "edit"):
+            try:
+                await event.edit(text, buttons=buttons)
+                return
+            except MessageNotModifiedError:
+                return
+            except ReplyMarkupInvalidError:
+                try:
+                    await event.edit(text)
+                    return
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        try:
+            await event.reply(text, buttons=buttons)
+        except ReplyMarkupInvalidError:
+            await event.reply(text)
+
+    def _build_bulk_resume_text(*, title: str, done: int, total: int, success: int, skipped: int, failed: int) -> str:
+        lines = [
+            "🚀 一键补齐并开启全部监听",
+            f"进度：{done}/{total}",
+            f"成功：{success}  跳过：{skipped}  失败：{failed}",
+        ]
+        current = (title or "").strip()
+        if current:
+            lines.append(f"当前：{current}")
+        return "\n".join(lines)
+
+    async def _edit_message_safe(chat_id: int, message_id: int, text: str) -> None:
+        try:
+            await bot_client.edit_message(int(chat_id), int(message_id), text, buttons=_reply_menu_keyboard())
+        except MessageNotModifiedError:
+            return
+        except ReplyMarkupInvalidError:
+            try:
+                await bot_client.edit_message(int(chat_id), int(message_id), text)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    async def _run_bulk_resume_and_listen(chat_id: int) -> None:
+        nonlocal bulk_resume_task
+        sources = db.list_download_sources(active_only=False)
+        if not sources:
+            await bot_client.send_message(int(chat_id), "📭 当前没有任何来源，无需补齐。", buttons=_reply_menu_keyboard())
+            bulk_resume_state.update(
+                {
+                    "running": False,
+                    "done": 0,
+                    "total": 0,
+                    "success": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                    "current_title": "",
+                    "started_at": 0.0,
+                }
+            )
+            bulk_resume_task = None
+            return
+
+        changed = db.set_all_download_sources_active(True)
+        runtime.refresh_sources_cache(force=True)
+
+        total = len(sources)
+        success = 0
+        skipped = 0
+        failed = 0
+        error_lines: List[str] = []
+        bulk_resume_state.update(
+            {
+                "running": True,
+                "done": 0,
+                "total": total,
+                "success": 0,
+                "skipped": 0,
+                "failed": 0,
+                "current_title": "",
+                "started_at": float(time.time()),
+            }
+        )
+
+        progress_msg = await bot_client.send_message(
+            int(chat_id),
+            _build_bulk_resume_text(
+                title=f"准备开始（已开启全部监听 {changed} 个来源）",
+                done=0,
+                total=total,
+                success=0,
+                skipped=0,
+                failed=0,
+            ),
+            buttons=_reply_menu_keyboard(),
+        )
+
+        try:
+            for idx, source in enumerate(sources, start=1):
+                source_id = int(source["id"])
+                title = str(source.get("display_title") or f"source_{source_id}")
+                bulk_resume_state["current_title"] = title
+
+                if runtime.is_cloning(source_id):
+                    skipped += 1
+                    bulk_resume_state.update(
+                        {
+                            "done": idx,
+                            "success": success,
+                            "skipped": skipped,
+                            "failed": failed,
+                        }
+                    )
+                    await _edit_message_safe(
+                        int(chat_id),
+                        int(progress_msg.id),
+                        _build_bulk_resume_text(
+                            title=f"{title}（跳过，已在克隆中）",
+                            done=idx,
+                            total=total,
+                            success=success,
+                            skipped=skipped,
+                            failed=failed,
+                        ),
+                    )
+                    continue
+
+                await _edit_message_safe(
+                    int(chat_id),
+                    int(progress_msg.id),
+                    _build_bulk_resume_text(
+                        title=f"{title}（开始补齐）",
+                        done=idx - 1,
+                        total=total,
+                        success=success,
+                        skipped=skipped,
+                        failed=failed,
+                    ),
+                )
+                try:
+                    task = runtime.start_clone(source_id, auto_listen=True)
+                    await task
+                    success += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    failed += 1
+                    if len(error_lines) < 5:
+                        error_lines.append(f"- {title}: {e}")
+                finally:
+                    bulk_resume_state.update(
+                        {
+                            "done": idx,
+                            "success": success,
+                            "skipped": skipped,
+                            "failed": failed,
+                        }
+                    )
+                    await _edit_message_safe(
+                        int(chat_id),
+                        int(progress_msg.id),
+                        _build_bulk_resume_text(
+                            title=title,
+                            done=idx,
+                            total=total,
+                            success=success,
+                            skipped=skipped,
+                            failed=failed,
+                        ),
+                    )
+
+            final_lines = [
+                "✅ 一键补齐并开启全部监听完成",
+                f"总数：{total}",
+                f"成功：{success}",
+                f"跳过：{skipped}",
+                f"失败：{failed}",
+            ]
+            if error_lines:
+                final_lines.append("")
+                final_lines.append("失败示例：")
+                final_lines.extend(error_lines)
+            await _edit_message_safe(int(chat_id), int(progress_msg.id), "\n".join(final_lines))
+        except asyncio.CancelledError:
+            await _edit_message_safe(
+                int(chat_id),
+                int(progress_msg.id),
+                "⏹️ 一键补齐并开启全部监听已取消。",
+            )
+            raise
+        finally:
+            bulk_resume_state.update(
+                {
+                    "running": False,
+                    "current_title": "",
+                }
+            )
+            bulk_resume_task = None
 
     async def _run_clone_with_progress(
         chat_id: int,
@@ -1462,7 +1537,7 @@ async def main_async() -> None:
 
             # 等待克隆完成
             try:
-                await asyncio.shield(task)
+                await task
                 ok = True
                 err = None
             except Exception as e:
@@ -1478,14 +1553,7 @@ async def main_async() -> None:
                     pass
 
             # 发送完成通知
-            final_status = f"✅ 本轮克隆完成：{title}" if ok else f"❌ 克隆失败：{title}\n原因：{err}"
-            isolated = db.isolated_clone_groups(source_id)
-            if isolated:
-                if ok:
-                    final_status = f"⚠️ 本轮扫描结束，仍有未完成的媒体组：{title}"
-                final_status += f"\n已隔离 {len(isolated)} 组，查看：/queue {source_id}"
-            if not ok and db.next_clone_group(source_id):
-                final_status += f"\n检查待处理队列：/queue {source_id}"
+            final_status = f"✅ 克隆完成并已开始监听：{title}" if ok else f"❌ 克隆失败：{title}\n原因：{err}"
             try:
                 await bot_client.send_message(int(chat_id), final_status, buttons=_reply_menu_keyboard())
             except Exception:
@@ -1550,51 +1618,14 @@ async def main_async() -> None:
         if not is_admin(event.sender_id):
             await deny(event)
             return
-        if not event.is_private:
-            await event.reply("请在 Bot 私聊中管理账号登录。")
-            return
         await _start_qr_login(int(event.sender_id), int(event.chat_id))
 
-    @bot_client.on(events.NewMessage(pattern=r"^/queue\s+(\d{1,18})(?:\s+(isolate|retry)\s+(-?\d{1,18}))?\s*$"))
-    async def on_clone_queue(event):
-        if not is_admin(event.sender_id):
-            await deny(event)
-            return
-        source_id = int(event.pattern_match.group(1))
-        action = event.pattern_match.group(2)
-        if not db.get_download_source(source_id):
-            await event.reply("未找到来源")
-            return
-        if action:
-            if shutting_down or runtime.is_cloning(source_id):
-                await event.reply("请等克隆停止后再调整队列。")
-                return
-            message_id = int(event.pattern_match.group(3))
-            changed = db.set_clone_isolation(source_id, message_id, action == "isolate")
-            if not changed:
-                await event.reply("未找到该待处理消息，或整组已处于目标状态。")
-                return
-            await event.reply("已隔离整组，保留原记录。请继续克隆。" if action == "isolate" else
-                              "已将整组放回待处理队列。请继续克隆。")
-            return
-        head = db.next_clone_group(source_id)
-        isolated = db.isolated_clone_groups(source_id)
-        lines = [f"来源 {source_id}，隔离 {len(isolated)} 组"]
-        if head:
-            lines.append(f"待处理首组消息 {head[0][0]}，隔离整组：/queue {source_id} isolate {head[0][0]}")
-        else:
-            lines.append("暂无未隔离的待处理消息。")
-        if isolated:
-            lines.append("隔离组首条 ID（最多 30 组）：" + ", ".join(str(row[0]) for row in isolated[:30]))
-            lines.append(f"恢复整组示例：/queue {source_id} retry {isolated[0][0]}")
-        await event.reply("\n".join(lines))
-
-    @bot_client.on(events.NewMessage(pattern=r"^/clone\s+(\d+)(?:\s+(\d+))?\s*$"))
+    @bot_client.on(events.NewMessage(pattern=r"^/clone\s+(\d+)(?:\s+(\d+))?"))
     async def on_clone(event):
         if not is_admin(event.sender_id):
             await deny(event)
             return
-        if not _can_dispatch(runtime):
+        if not user_ready:
             await _notify_need_login(event)
             return
         source_id = int(event.pattern_match.group(1))
@@ -1609,12 +1640,9 @@ async def main_async() -> None:
         if runtime.is_cloning(source_id):
             await event.reply("该来源正在克隆中", buttons=_reply_menu_keyboard())
             return
-        if start_from_id is not None and not 1 <= start_from_id <= 2147483647:
-            await event.reply("起点必须是有效的正整数消息 ID。")
-            return
         title = str(source.get("display_title") or f"source_{source_id}")
         task = runtime.start_clone(source_id, auto_listen=True, start_from_message_id=start_from_id)
-        runtime.spawn(_run_clone_with_progress, int(event.chat_id), source_id, title, task)
+        asyncio.create_task(_run_clone_with_progress(int(event.chat_id), source_id, title, task))
 
     @bot_client.on(events.NewMessage(pattern=r"^/addchannel\s+(.+)$"))
     async def on_add_channel(event):
@@ -1725,6 +1753,7 @@ async def main_async() -> None:
 
     @bot_client.on(events.CallbackQuery)
     async def on_callback(event):
+        nonlocal bulk_resume_task
         if not is_admin(event.sender_id):
             await event.answer("无权限", alert=True)
             return
@@ -1733,21 +1762,138 @@ async def main_async() -> None:
         user_id = int(event.sender_id)
 
         if data.startswith(b"login:"):
-            if int(event.chat_id or 0) != int(user_id):
-                await event.answer("请在 Bot 私聊中管理账号登录。", alert=True)
-                return
             action = data.decode("utf-8", errors="ignore").split(":")[1] if b":" in data else ""
             if action in {"qr", "refresh"}:
                 await event.answer("正在生成二维码…")
                 await _start_qr_login(int(user_id), int(event.chat_id), force=(action == "refresh"))
                 return
-            if action == "switch":
-                await event.answer("正在切换账号…")
-                await _start_qr_login(int(user_id), int(event.chat_id), force=True)
+            if action == "phone":
+                if user_ready:
+                    await event.answer("当前激活账号已登录，如需登录新账号请先新建并切换。", alert=True)
+                    return
+                pending[user_id] = PendingTextInput(kind="acct_phone")
+                await event.answer("请发送手机号")
+                await bot_client.send_message(
+                    int(event.chat_id),
+                    f"📱 当前激活账号：{_current_account_name()}\n"
+                    "请发送手机号。\n"
+                    "可选备注名可用“|”分隔，例如：\n"
+                    "+8613812345678 | 我的备用号",
+                    buttons=_reply_menu_keyboard(),
+                )
                 return
             if action == "cancel":
-                cancelled = await _cancel_qr_state(int(user_id))
-                await event.answer("已取消" if cancelled else "账号切换正在完成")
+                await _cancel_qr_state(int(user_id))
+                await event.answer("已取消")
+                return
+            await event.answer("无效操作", alert=True)
+            return
+
+        if data.startswith(b"acct:"):
+            parts = data.decode("utf-8", errors="ignore").split(":")
+            action = parts[1] if len(parts) > 1 else ""
+
+            if action == "menu":
+                await _show_account_menu(event, edit=True)
+                return
+            if action == "close":
+                await event.answer("已返回菜单")
+                await show_home(event)
+                return
+            if action == "noop":
+                await event.answer("请选择可执行的账号操作")
+                return
+            if action == "new":
+                pending.pop(user_id, None)
+                await _cancel_qr_state(int(user_id))
+                session_name = f"user_account_{int(time.time() * 1000)}"
+                label = f"新账号 {time.strftime('%H:%M:%S')}"
+                account_id = db.create_tg_account(
+                    session_name=session_name,
+                    label=label,
+                    status="new",
+                    status_message="等待登录",
+                )
+                await _switch_active_account(account_id)
+                await event.answer("已创建新账号")
+                await _show_account_menu(
+                    event,
+                    extra="已创建并切换到新账号，请继续扫码登录或使用手机号验证码登录。",
+                    edit=True,
+                )
+                return
+            if action == "switch":
+                if len(parts) < 3 or not parts[2].isdigit():
+                    await event.answer("无效账号", alert=True)
+                    return
+                target_id = int(parts[2])
+                pending.pop(user_id, None)
+                await _cancel_qr_state(int(user_id))
+                ok = await _switch_active_account(target_id)
+                await event.answer("已切换账号")
+                await _show_account_menu(
+                    event,
+                    extra=(
+                        f"已切换到账号：{_current_account_name()}。\n"
+                        + ("该账号已登录，监听/克隆已恢复。" if ok else "该账号尚未登录，请继续完成登录。")
+                    ),
+                    edit=True,
+                )
+                return
+            if action == "delask":
+                if len(parts) < 3 or not parts[2].isdigit():
+                    await event.answer("无效账号", alert=True)
+                    return
+                target = db.get_tg_account(int(parts[2]))
+                if not target:
+                    await event.answer("账号不存在", alert=True)
+                    return
+                if bool(target.get("is_active")):
+                    await event.answer("不能删除当前激活账号，请先切换到其他账号。", alert=True)
+                    return
+                name = _build_account_label(
+                    label=target.get("label"),
+                    phone=target.get("phone"),
+                    username=target.get("username"),
+                    user_id=int(target.get("user_id") or 0) or None,
+                )
+                try:
+                    await event.edit(
+                        f"⚠️ 确认删除账号：{name}\n"
+                        "将删除数据库记录，并尝试删除本地 session 文件。",
+                        buttons=[
+                            [
+                                Button.inline("确认删除", f"acct:delconfirm:{int(target['id'])}".encode("utf-8")),
+                                Button.inline("取消", b"acct:menu"),
+                            ]
+                        ],
+                    )
+                except Exception:
+                    await event.reply("删除确认界面打开失败，请重试。", buttons=_reply_menu_keyboard())
+                return
+            if action == "delconfirm":
+                if len(parts) < 3 or not parts[2].isdigit():
+                    await event.answer("无效账号", alert=True)
+                    return
+                target = db.get_tg_account(int(parts[2]))
+                if not target:
+                    await event.answer("账号不存在", alert=True)
+                    await _show_account_menu(event, edit=True)
+                    return
+                if bool(target.get("is_active")):
+                    await event.answer("不能删除当前激活账号。", alert=True)
+                    await _show_account_menu(event, edit=True)
+                    return
+                name = _build_account_label(
+                    label=target.get("label"),
+                    phone=target.get("phone"),
+                    username=target.get("username"),
+                    user_id=int(target.get("user_id") or 0) or None,
+                )
+                await _delete_account_session_files(str(target.get("session_name") or ""))
+                ok = db.delete_tg_account(int(target["id"]))
+                await event.answer("已删除" if ok else "删除失败")
+                await _show_account_menu(event, extra=f"已删除账号：{name}" if ok else "删除账号失败。", edit=True)
                 return
             await event.answer("无效操作", alert=True)
             return
@@ -1755,10 +1901,6 @@ async def main_async() -> None:
         if data.startswith(b"src:"):
             parts = data.decode("utf-8", errors="ignore").split(":")
             action = parts[1] if len(parts) > 1 else ""
-            owner = runtime
-            if action in {"clone", "clonestop", "clonerun", "clonefrom0", "cloneask", "uploadsrc", "patch"} and not _can_dispatch(owner):
-                await event.answer("账号未就绪或正在切换，暂不能启动任务。", alert=True)
-                return
 
             def _current_page() -> int:
                 return int(source_list_page_by_user.get(user_id, 0) or 0)
@@ -1781,7 +1923,7 @@ async def main_async() -> None:
                 except ReplyMarkupInvalidError:
                     await event.edit(text)
 
-            if (not user_ready) and action not in {"refresh", "page", "noop", "close"}:
+            if (not user_ready) and action not in {"refresh", "page", "noop", "close", "toggle", "allon", "alloff"}:
                 await _notify_need_login(event, alert=True)
                 return
 
@@ -1801,6 +1943,29 @@ async def main_async() -> None:
 
             if action == "noop":
                 await event.answer("请选择下方操作按钮")
+                return
+
+            if action == "allon":
+                changed = db.set_all_download_sources_active(True)
+                runtime.refresh_sources_cache(force=True)
+                await event.answer(f"已开启全部监听（{changed} 个来源）")
+                await _refresh()
+                return
+
+            if action == "alloff":
+                changed = db.set_all_download_sources_active(False)
+                runtime.refresh_sources_cache(force=True)
+                await event.answer(f"已暂停全部监听（{changed} 个来源）")
+                await _refresh()
+                return
+
+            if action == "bulkresume":
+                if bulk_resume_task and not bulk_resume_task.done():
+                    await event.answer("批量补齐任务已在运行中，请等待当前任务完成。", alert=True)
+                    return
+                await event.answer("已开始后台批量补齐…")
+                bulk_resume_task = asyncio.create_task(_run_bulk_resume_and_listen(int(event.chat_id)))
+                await _refresh()
                 return
 
             if len(parts) < 3 or not parts[2].isdigit():
@@ -1830,10 +1995,7 @@ async def main_async() -> None:
                 await event.answer("请选择克隆起始方式")
                 await bot_client.send_message(
                     int(event.chat_id),
-                    f"📦 克隆：{title}\n" +
-                    ("旧记录可能来自实时监听，历史缺口未知。点“继续克隆”会从最早可访问消息重扫。\n" if db.clone_origin(source_id) is None
-                     else "继续克隆只沿用已选范围的断点，不保证更早历史完整。\n") +
-                    "指定 ID 或链接会从该条开始重扫，不检查更早消息。",
+                    f"📦 克隆：{title}\n请选择起始方式：\n- 继续克隆：从该来源上次记录的 last_message_id 开始\n- 指定ID/链接：从指定消息开始（包含该消息）",
                     buttons=[
                         [
                             Button.inline("▶ 继续克隆", f"src:clonerun:{source_id}".encode("utf-8")),
@@ -1880,13 +2042,17 @@ async def main_async() -> None:
                     await event.answer("已在克隆中")
                     return
                 title = str(source.get("display_title") or f"source_{source_id}")
-                await event.answer("旧断点未确认，将从头重扫。" if db.clone_origin(source_id) is None else "开始克隆…")
-                if not _can_dispatch(owner):
-                    await event.reply("账号状态已变化，请重新发起克隆。")
-                    return
-                task = owner.start_clone(source_id, auto_listen=True)
-                owner.spawn(_run_clone_with_progress, int(event.chat_id), source_id, title, task,
-                            int(getattr(event, "message_id", 0) or 0) or None)
+                await event.answer("开始克隆…")
+                task = runtime.start_clone(source_id, auto_listen=True)
+                asyncio.create_task(
+                    _run_clone_with_progress(
+                        int(event.chat_id),
+                        source_id,
+                        title,
+                        task,
+                        list_message_id=int(getattr(event, "message_id", 0) or 0) or None,
+                    )
+                )
                 await _refresh()
                 return
 
@@ -1929,26 +2095,13 @@ async def main_async() -> None:
 
                 async def _run_upload() -> None:
                     try:
-                        await owner.upload_source(source_id, local_dir, remote_dir)
+                        await runtime.upload_source(source_id, local_dir, remote_dir)
                         result = f"✅ 上传并校验完成：{title}\n远端：{remote_dir}"
                     except UploadError as exc:
                         result = f"❌ 上传失败：{title}\n原因：{exc}"
-                    except Exception as exc:
-                        result = f"❌ 上传异常：{title}\n原因：{exc}"
-                    try:
-                        await bot_client.edit_message(
-                            int(event.chat_id),
-                            int(msg.id),
-                            result,
-                            buttons=_reply_menu_keyboard(),
-                        )
-                    except Exception:
-                        pass
+                    await _edit_message_safe(int(event.chat_id), int(msg.id), result)
 
-                if not _can_dispatch(owner):
-                    await event.reply("账号状态已变化，未启动上传。")
-                    return
-                upload_tasks[source_id] = owner.spawn(_run_upload)
+                upload_tasks[source_id] = asyncio.create_task(_run_upload())
                 await _refresh()
                 return
 
@@ -1958,12 +2111,16 @@ async def main_async() -> None:
                     return
                 title = str(source.get("display_title") or f"source_{source_id}")
                 await event.answer("从头克隆…")
-                if not _can_dispatch(owner):
-                    await event.reply("账号状态已变化，请重新发起克隆。")
-                    return
-                task = owner.start_clone(source_id, auto_listen=True, start_from_message_id=1)
-                owner.spawn(_run_clone_with_progress, int(event.chat_id), source_id, title, task,
-                            int(getattr(event, "message_id", 0) or 0) or None)
+                task = runtime.start_clone(source_id, auto_listen=True, start_from_message_id=1)
+                asyncio.create_task(
+                    _run_clone_with_progress(
+                        int(event.chat_id),
+                        source_id,
+                        title,
+                        task,
+                        list_message_id=int(getattr(event, "message_id", 0) or 0) or None,
+                    )
+                )
                 await _refresh()
                 return
 
@@ -2214,22 +2371,9 @@ async def main_async() -> None:
             pending.pop(user_id, None)
             await event.reply(_build_status_text(), buttons=_reply_menu_keyboard())
             return
-        if text == "账号登录":
+        if text in {"账号管理", "账号登录"}:
             pending.pop(user_id, None)
-            if not event.is_private:
-                await event.reply("请在 Bot 私聊中管理账号登录。")
-                return
-            if not webapp_url:
-                await event.reply("安全登录面板不可用，请发送 /login 扫码登录。需要两步验证时请联系管理员配置 HTTPS 面板。", buttons=_reply_menu_keyboard())
-                return
-            try:
-                reference = await _issue_login_request(int(user_id), int(event.chat_id))
-            except PublicLoginError as exc:
-                await event.reply(str(exc), buttons=_reply_menu_keyboard())
-                return
-            panel_url = f"{webapp_url}/login?ref={urllib.parse.quote(reference)}"
-            await event.reply("请在以下安全面板完成手机号、验证码及可选两步验证。请勿在聊天中发送验证码或密码。",
-                              buttons=_webapp_button(panel_url))
+            await _show_account_menu(event)
             return
         if text == "添加频道":
             pending[user_id] = PendingTextInput(kind="addchannel")
@@ -2250,8 +2394,115 @@ async def main_async() -> None:
 
         if isinstance(state, PendingTextInput):
             try:
-                owner = runtime
-                if not _can_dispatch(owner):
+                if state.kind == "qr_2fa":
+                    password = (text or "").strip()
+                    if not password:
+                        await event.reply("2FA 密码不能为空，请重新发送。", buttons=_reply_menu_keyboard())
+                        return
+                    try:
+                        await user_client.sign_in(password=password)
+                        pending.pop(user_id, None)
+                        qr_states.pop(int(user_id), None)
+                        await _sync_active_account_profile(mark_login=True)
+                        await _set_user_ready(True, reason="qr_2fa", notify=True, force_refresh=True)
+                        await event.reply(
+                            f"✅ 2FA 登录成功，当前账号：{_current_account_name()}。",
+                            buttons=_reply_menu_keyboard(),
+                        )
+                    except Exception as e:
+                        await event.reply(f"❌ 2FA 登录失败：{e}\n请重新发送密码或重新扫码。", buttons=_reply_menu_keyboard())
+                    return
+
+                if state.kind == "acct_phone":
+                    account_id = int(active_account["id"]) if active_account else 0
+                    raw = (text or "").strip()
+                    phone = raw
+                    custom_label = ""
+                    if "|" in raw:
+                        phone, custom_label = [part.strip() for part in raw.split("|", 1)]
+                    if not phone:
+                        await event.reply("手机号不能为空，请重新发送。", buttons=_reply_menu_keyboard())
+                        return
+                    update_fields = {
+                        "phone": phone,
+                        "status": "pending_code",
+                        "status_message": "验证码已发送，等待输入",
+                    }
+                    if custom_label:
+                        update_fields["label"] = custom_label
+                    db.update_tg_account(account_id, **update_fields)
+                    await _refresh_active_account_from_db()
+                    try:
+                        await _ensure_user_connected()
+                        result = await user_client.send_code_request(phone)
+                        pending[user_id] = PendingTextInput(
+                            kind="acct_code",
+                            payload={"phone": phone, "phone_code_hash": str(result.phone_code_hash or "")},
+                        )
+                        await event.reply(
+                            f"✅ 验证码已发送到：{phone}\n请直接发送验证码。",
+                            buttons=_reply_menu_keyboard(),
+                        )
+                    except Exception as e:
+                        pending.pop(user_id, None)
+                        db.update_tg_account(account_id, status="error", status_message=str(e))
+                        await _refresh_active_account_from_db()
+                        await event.reply(f"❌ 发送验证码失败：{e}", buttons=_reply_menu_keyboard())
+                    return
+
+                if state.kind == "acct_code":
+                    payload = state.payload or {}
+                    phone = str(payload.get("phone") or "").strip()
+                    phone_code_hash = str(payload.get("phone_code_hash") or "").strip()
+                    code = (text or "").strip()
+                    if not phone or not phone_code_hash:
+                        pending.pop(user_id, None)
+                        await event.reply("登录上下文已失效，请重新发起手机号登录。", buttons=_reply_menu_keyboard())
+                        return
+                    if not code:
+                        await event.reply("验证码不能为空，请重新发送。", buttons=_reply_menu_keyboard())
+                        return
+                    try:
+                        await _ensure_user_connected()
+                        await user_client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+                        pending.pop(user_id, None)
+                        await _sync_active_account_profile(mark_login=True)
+                        await _set_user_ready(True, reason="phone_code", notify=True, force_refresh=True)
+                        await event.reply(
+                            f"✅ 验证码登录成功，当前账号：{_current_account_name()}。",
+                            buttons=_reply_menu_keyboard(),
+                        )
+                    except SessionPasswordNeededError:
+                        pending[user_id] = PendingTextInput(kind="acct_2fa", payload={"phone": phone})
+                        await event.reply("🔐 当前账号启用了 2FA，请直接发送 2FA 密码。", buttons=_reply_menu_keyboard())
+                    except Exception as e:
+                        db.update_tg_account(int(active_account["id"]), status="error", status_message=str(e))
+                        await _refresh_active_account_from_db()
+                        await event.reply(f"❌ 验证码登录失败：{e}", buttons=_reply_menu_keyboard())
+                    return
+
+                if state.kind == "acct_2fa":
+                    password = (text or "").strip()
+                    if not password:
+                        await event.reply("2FA 密码不能为空，请重新发送。", buttons=_reply_menu_keyboard())
+                        return
+                    try:
+                        await _ensure_user_connected()
+                        await user_client.sign_in(password=password)
+                        pending.pop(user_id, None)
+                        await _sync_active_account_profile(mark_login=True)
+                        await _set_user_ready(True, reason="phone_2fa", notify=True, force_refresh=True)
+                        await event.reply(
+                            f"✅ 2FA 登录成功，当前账号：{_current_account_name()}。",
+                            buttons=_reply_menu_keyboard(),
+                        )
+                    except Exception as e:
+                        db.update_tg_account(int(active_account["id"]), status="error", status_message=str(e))
+                        await _refresh_active_account_from_db()
+                        await event.reply(f"❌ 2FA 登录失败：{e}\n请重新发送密码。", buttons=_reply_menu_keyboard())
+                    return
+
+                if not user_ready:
                     pending.pop(user_id, None)
                     await _notify_need_login(event)
                     return
@@ -2306,12 +2557,21 @@ async def main_async() -> None:
                             raise ValueError("该链接不属于当前话题（thread_id 不一致）")
 
                     pending.pop(user_id, None)
-                    if not _can_dispatch(owner):
-                        await event.reply("账号状态已变化，未启动克隆。")
-                        return
-                    task = owner.start_clone(src_id, auto_listen=True, start_from_message_id=msg_id)
+                    # 如果起始ID小于已记录 last_message_id，则先重置进度（否则会看起来“没从指定ID开始”）
+                    prev_last = int(source.get("last_message_id") or 0)
+                    if int(msg_id) <= prev_last:
+                        db.set_download_source_last_message(src_id, max(0, int(msg_id) - 1))
+                        runtime.refresh_sources_cache(force=True)
+                        try:
+                            await event.reply(
+                                f"已重置克隆起点：last_message_id {prev_last} -> {max(0, int(msg_id) - 1)}",
+                                buttons=_reply_menu_keyboard(),
+                            )
+                        except Exception:
+                            pass
+                    task = runtime.start_clone(src_id, auto_listen=True, start_from_message_id=msg_id)
                     title = str(source.get("display_title") or f"source_{src_id}")
-                    owner.spawn(_run_clone_with_progress, int(event.chat_id), src_id, title, task)
+                    asyncio.create_task(_run_clone_with_progress(int(event.chat_id), src_id, title, task))
                     await event.reply(
                         f"已开始克隆：{source.get('display_title')}\n起始消息ID: {msg_id}\n\n完成后会自动开始监听。",
                         buttons=_reply_menu_keyboard(),
@@ -2386,50 +2646,34 @@ async def main_async() -> None:
 
                     async def _run_patch() -> None:
                         done = 0
-                        failed = []
-
-                        async def _patch_one(message_id: int) -> Optional[int]:
-                            try:
-                                await owner.download_group_by_message_id(src_id, message_id)
-                                return None
-                            except Exception:
-                                logger.exception("补克隆失败：来源 %s 消息 %s", src_id, message_id)
-                                return message_id
-
-                        tasks = [owner.spawn(_patch_one, mid) for mid in msg_ids]
+                        tasks = [asyncio.create_task(runtime.download_group_by_message_id(src_id, mid)) for mid in msg_ids]
                         for fut in asyncio.as_completed(tasks):
-                            failed_id = await fut
-                            if failed_id is not None:
-                                failed.append(failed_id)
+                            try:
+                                await fut
+                            except Exception:
+                                pass
                             done += 1
                             if done % 2 == 0 or done == len(tasks):
                                 try:
                                     await bot_client.edit_message(
                                         int(event.chat_id),
                                         int(progress_msg.id),
-                                        f"🔁 已处理：{done}/{len(tasks)}，失败 {len(failed)}\n来源：{title}",
+                                        f"🔁 补克隆进行中：{done}/{len(tasks)}\n来源：{title}",
                                         buttons=_reply_menu_keyboard(),
                                     )
                                 except Exception:
                                     pass
-                        summary = f"✅ 补克隆成功：{done}/{len(tasks)}"
-                        if failed:
-                            summary = (f"⚠️ 补克隆成功 {done - len(failed)}，失败 {len(failed)}\n"
-                                       "失败 ID（最多 50 条）：" + ", ".join(map(str, failed[:50])))
                         try:
                             await bot_client.edit_message(
                                 int(event.chat_id),
                                 int(progress_msg.id),
-                                f"{summary}\n来源：{title}",
+                                f"✅ 补克隆完成：{len(tasks)}/{len(tasks)}\n来源：{title}",
                                 buttons=_reply_menu_keyboard(),
                             )
                         except Exception:
-                            await bot_client.send_message(int(event.chat_id), f"{summary}\n来源：{title}")
+                            pass
 
-                    if not _can_dispatch(owner):
-                        await event.reply("账号状态已变化，未启动补克隆。")
-                        return
-                    owner.spawn(_run_patch)
+                    asyncio.create_task(_run_patch())
                     return
 
                 if state.kind == "addgroup":
@@ -2487,60 +2731,27 @@ async def main_async() -> None:
                 await event.reply(f"操作失败: {e}", buttons=_reply_menu_keyboard())
                 return
 
-    logger = logging.getLogger(__name__)
-    if webapp_url:
-        try:
-            webapp_port = int(_env_str("BOT_WEBAPP_BIND_PORT", "8765"))
-            if not 1 <= webapp_port <= 65535:
-                raise ValueError("BOT_WEBAPP_BIND_PORT 必须为 1 至 65535 的整数")
-            webapp_http = MiniAppHttpServer("127.0.0.1", webapp_port, str(bot_token), set(admin_ids), _webapp_api)
-            await webapp_http.start()
-            logger.info("安全登录面板 API 已在回环地址启动；外部 HTTPS 由部署反向代理提供。")
-        except Exception:
-            webapp_http = None
-            webapp_url = ""
-            logger.exception("安全登录面板 API 启动失败；将通过 Bot 提供扫码登录回退。")
-    watchdog_task = asyncio.create_task(_session_watchdog())
-    login_cleanup_task = asyncio.create_task(_expire_login_requests())
-    drive_watchdog = asyncio.create_task(drive.watch())
     logger.info("管理 Bot 已启动")
     try:
-        async with user_state_lock:
-            if initial_user_authorized is False and not user_ready:
-                await _set_user_ready(False, reason="startup", notify=True)
         await bot_client.run_until_disconnected()
     finally:
-        shutting_down = True
-        runtime.begin_stop()
-        watchdog_task.cancel()
-        login_cleanup_task.cancel()
-        drive_watchdog.cancel()
-        await asyncio.gather(watchdog_task, login_cleanup_task, drive_watchdog, return_exceptions=True)
-        # 同一时刻只有一个切换任务持锁。只取消尚未回滚的任务，等待其文件清理完毕。
-        switching = [attempt for attempt in login_requests.values() if attempt.get("switch_task")]
-        for attempt in switching:
-            if attempt["phase"] == "promoting":
-                attempt["switch_task"].cancel()
-        await asyncio.gather(*(attempt["switch_task"] for attempt in switching), return_exceptions=True)
-        qr_tasks = [state.task for state in qr_states.values() if state.task and not state.task.done()]
-        for task in qr_tasks:
-            task.cancel()
-        await asyncio.gather(*qr_tasks, return_exceptions=True)
-        if webapp_http:
-            await webapp_http.close()
         pending.clear()
+        for st in list(qr_states.values()):
+            try:
+                if st.task and (not st.task.done()):
+                    st.task.cancel()
+            except Exception:
+                pass
         qr_states.clear()
-        for reference in list(login_requests):
-            await _discard_login_request(reference)
-        for task in upload_tasks.values():
-            if not task.done():
-                task.cancel()
-        if upload_tasks:
-            await asyncio.gather(*upload_tasks.values(), return_exceptions=True)
+        tasks = [watchdog_task, drive_watchdog, *upload_tasks.values()]
+        if bulk_resume_task:
+            tasks.append(bulk_resume_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await runtime.stop()
         await bot_client.disconnect()
-        if not recovery_required and user_client.is_connected():
-            await user_client.disconnect()
+        await user_client.disconnect()
 
 
 def main() -> None:
