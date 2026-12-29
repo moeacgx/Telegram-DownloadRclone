@@ -725,6 +725,8 @@ class Database:
                 remote_dir=excluded.remote_dir,
                 status=excluded.status,
                 error_message=excluded.error_message,
+                local_deleted=0,
+                uploaded_at=NULL,
                 updated_at=CURRENT_TIMESTAMP,
                 downloaded_at=CASE
                     WHEN excluded.status='downloaded' THEN CURRENT_TIMESTAMP
@@ -746,15 +748,29 @@ class Database:
         self.conn.commit()
         return cursor.rowcount > 0
 
+    def list_pending_uploads(self) -> list:
+        """本地下载完成和下载中断的记录都要保留，按最早记录优先补齐。"""
+        rows = self.conn.execute(
+            """
+            SELECT source_id, group_uid
+            FROM download_groups
+            WHERE status IN ('downloaded', 'failed') AND remote_dir IS NOT NULL AND remote_dir != ''
+            ORDER BY id
+            """
+        )
+        return [dict(row) for row in rows]
+
     def mark_download_group_uploaded(
-        self, source_id: int, group_uid: str, uploaded: bool, remote_dir: str, local_deleted: bool
+        self, source_id: int, group_uid: str, uploaded: bool, remote_dir: str, local_deleted: bool,
+        error_message: Optional[str] = None,
     ) -> bool:
         cursor = self.conn.cursor()
         if uploaded:
             cursor.execute(
                 """
                 UPDATE download_groups
-                SET status='uploaded', remote_dir=?, uploaded_at=CURRENT_TIMESTAMP, local_deleted=?, updated_at=CURRENT_TIMESTAMP
+                SET status='uploaded', remote_dir=?, uploaded_at=CURRENT_TIMESTAMP, local_deleted=?,
+                    error_message=NULL, updated_at=CURRENT_TIMESTAMP
                 WHERE source_id=? AND group_uid=?
                 """,
                 (str(remote_dir), 1 if local_deleted else 0, int(source_id), str(group_uid)),
@@ -763,10 +779,10 @@ class Database:
             cursor.execute(
                 """
                 UPDATE download_groups
-                SET status='downloaded', remote_dir=?, local_deleted=?, updated_at=CURRENT_TIMESTAMP
+                SET status='downloaded', remote_dir=?, local_deleted=?, error_message=?, updated_at=CURRENT_TIMESTAMP
                 WHERE source_id=? AND group_uid=?
                 """,
-                (str(remote_dir), 1 if local_deleted else 0, int(source_id), str(group_uid)),
+                (str(remote_dir), 1 if local_deleted else 0, error_message, int(source_id), str(group_uid)),
             )
         self.conn.commit()
         return cursor.rowcount > 0
@@ -788,7 +804,9 @@ class Database:
         cursor = self.conn.cursor()
         cursor.execute(
             """
-            SELECT status, COUNT(1) AS cnt
+            SELECT status, COUNT(1) AS cnt,
+                   SUM(CASE WHEN status='downloaded' AND remote_dir != '' THEN 1 ELSE 0 END) AS pending,
+                   SUM(CASE WHEN status='downloaded' AND error_message != '' THEN 1 ELSE 0 END) AS upload_failed
             FROM download_groups
             WHERE source_id=?
             GROUP BY status
@@ -798,6 +816,8 @@ class Database:
         rows = cursor.fetchall()
         counts = {str(r[0]): int(r[1]) for r in rows}
         counts["total"] = int(sum(counts.values()))
+        counts["pending_uploads"] = sum(row["pending"] for row in rows)
+        counts["upload_failed"] = sum(row["upload_failed"] for row in rows)
         return counts
 
     def get_download_group(self, source_id: int, group_uid: str) -> Optional[dict]:
@@ -826,15 +846,6 @@ class Database:
             "error_message": r[8],
             "local_deleted": bool(r[9]),
         }
-
-    def clear_failed_download_groups(self, source_id: int) -> None:
-        """清理指定来源的失败下载记录，避免重启后显示旧的失败数据"""
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "DELETE FROM download_groups WHERE source_id = ? AND status = 'failed'",
-            (int(source_id),)
-        )
-        self.conn.commit()
 
     def delete_download_group(self, source_id: int, group_uid: str) -> bool:
         cursor = self.conn.cursor()
