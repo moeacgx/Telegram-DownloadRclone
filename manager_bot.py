@@ -1911,9 +1911,6 @@ async def main_async() -> None:
 
                 source_title = sanitize_path_component(source.get("display_title") or f"chat_{abs(source['chat_id'])}")
                 local_dir = downloader_cfg.download_root_dir / source_title
-                if not local_dir.exists():
-                    await event.answer("本地目录不存在", alert=True)
-                    return
 
                 remote_base = (downloader_cfg.rclone_remote_base_dir or "").strip("/\\")
                 remote_rel = "/".join(part for part in [remote_base, source_title] if part)
