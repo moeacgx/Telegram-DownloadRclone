@@ -49,15 +49,16 @@ from telethon.errors import FloodWaitError
 from database import Database
 from login_code import TELEGRAM_SERVICE_CHAT_ID, extract_login_code, format_login_code_notice
 from upload import (
-    DriveAccessError,
-    DriveAuthError,
+    UploadAlerts,
     UploadError,
     UploadNotifier,
+    UploadPathError,
     check_drive_access,
     copy_and_check,
     format_drive_failure,
     format_manual_upload_failure,
     format_upload_failure,
+    upload_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -795,49 +796,38 @@ class RcloneDrive:
     def __init__(self, cfg: AppConfig) -> None:
         self._cfg = cfg
         self.notifier = UploadNotifier(cfg.notify_chat_id, cfg.notify_topic_id)
+        self.alerts = UploadAlerts(self.notifier, cfg.rclone_remote or "")
         self._lock = asyncio.Lock()
-        self._reported: Set[str] = set()
-
-    async def _report_access_error(self, exc: DriveAccessError) -> None:
-        if exc.title in self._reported:
-            return
-        advice = (
-            "请检查 rclone 授权，必要时重新登录网盘账号。"
-            if isinstance(exc, DriveAuthError)
-            else "请检查网络连接和网盘服务，机器人会继续自动重试。"
-        )
-        text = format_drive_failure(exc.title, self._cfg.rclone_remote, str(exc), advice)
-        if await self.notifier.send(text, parse_mode="HTML"):
-            self._reported.add(exc.title)
 
     async def copy(self, local_dir: Path, remote_dir: str, files: Optional[List[Path]] = None) -> None:
         async with self._lock:
-            try:
-                await copy_and_check(
-                    resolve_rclone_executable(), local_dir, remote_dir, self._cfg.rclone_extra_args,
-                    files, log_command=should_log_rclone_command(),
-                )
-            except DriveAccessError as exc:
-                await self._report_access_error(exc)
-                # 继续交给上传者保存失败记录，并发送这次文件上传的提醒。
-                raise
-            self._reported.clear()
+            # 由调用者携带上传任务信息统一告警，避免鉴权失败同时推送两条。
+            await copy_and_check(
+                resolve_rclone_executable(), local_dir, remote_dir, self._cfg.rclone_extra_args,
+                files, log_command=should_log_rclone_command(),
+            )
 
     async def watch(self) -> None:
         remote = self._cfg.rclone_remote
-        if not self._cfg.rclone_enabled or not remote or not self.notifier.configured:
+        if not remote or not self.notifier.configured:
             return
-        while True:
+        if self._cfg.rclone_enabled:
+            # 重启后先由本次巡检或上传确认访问状态，避免沿用停机前的恢复结论。
+            self.alerts.require_access_check()
+        await asyncio.gather(self._watch_access(remote), self.alerts.watch())
+
+    async def _watch_access(self, remote: str) -> None:
+        while self._cfg.rclone_enabled:
             try:
                 # 与上传串行，避免两个 rclone 进程同时刷新同一份授权。
-                async with self._lock:
-                    try:
+                try:
+                    async with self._lock:
                         await check_drive_access(resolve_rclone_executable(), remote)
-                    except DriveAccessError as exc:
-                        logger.warning("网盘访问检查失败：%s", exc)
-                        await self._report_access_error(exc)
-                    else:
-                        self._reported.clear()
+                except UploadError as error:
+                    logger.warning("网盘访问检查失败：%s", error)
+                    self.alerts.failed(error, format_drive_failure(remote, error))
+                else:
+                    self.alerts.confirmed()
             except Exception:
                 logger.exception("网盘检查异常，将在下一轮重试")
             await asyncio.sleep(15 * 60)
@@ -850,7 +840,6 @@ class RcloneUploader:
         self.drive = drive or RcloneDrive(cfg)
         self._queue: asyncio.Queue[Tuple[int, PreparedDownloadGroup, asyncio.Future[bool]]] = asyncio.Queue()
         self._busy: Dict[Tuple[int, str], asyncio.Event] = {}
-        self._reported: Dict[Tuple[int, str], str] = {}
         self._worker: Optional[asyncio.Task] = None
         self._stopped = False
 
@@ -942,36 +931,36 @@ class RcloneUploader:
         self._queue.put_nowait((source_id, group, future))
         return future
 
-    async def report_failure(self, source_id: int, group: PreparedDownloadGroup, reason: str) -> None:
-        key = (source_id, group.group_uid)
-        if self._reported.get(key) == reason:
-            return
+    def report_failure(
+        self, source_id: int, group: PreparedDownloadGroup, error: UploadError,
+        files: Optional[List[Path]] = None,
+    ) -> None:
         source = self._db.get_download_source(source_id)
         title = (source or {}).get("display_title") or f"来源 {source_id}"
         text = format_upload_failure(
-            title, group.date_str, group.seq, group.last_message_id, reason,
-            [path.name for path in _group_files(group)],
+            title, group.date_str, group.seq, group.last_message_id, str(error),
+            [path.name for path in files or []], retry_enabled=bool(self._cfg.rclone_retry_interval),
         )
-        if await self.drive.notifier.send(text, parse_mode="HTML"):
-            self._reported[key] = reason
+        self.drive.alerts.failed(error, text, f"group:{source_id}:{group.group_uid}")
 
     async def _run(self) -> None:
         while True:
             source_id, group, future = await self._queue.get()
             ok = False
+            files = []
             try:
                 try:
                     files = _group_files(group)
                     logger.info("开始上传：%s -> %s", group.local_dir, group.remote_dir)
                     await self.drive.copy(group.local_dir, group.remote_dir or "", files)
                 except Exception as exc:
-                    reason = str(exc) if isinstance(exc, UploadError) else f"上传异常（{type(exc).__name__}）"
-                    logger.error("上传失败：%s %s", group.remote_dir, reason, exc_info=True)
+                    error = upload_error(exc)
+                    logger.error("上传失败：%s %s", group.remote_dir, error, exc_info=True)
                     self._db.mark_download_group_uploaded(
                         source_id, group.group_uid, uploaded=False, remote_dir=group.remote_dir,
-                        local_deleted=False, error_message=reason,
+                        local_deleted=False, error_message=str(error),
                     )
-                    await self.report_failure(source_id, group, reason)
+                    self.report_failure(source_id, group, error, files)
                     continue
 
                 # 先记录校验成功。清理出错不能把已经上传的组改回下载失败。
@@ -981,7 +970,7 @@ class RcloneUploader:
                 if not ok:
                     logger.warning("上传记录已失效，保留本地文件：%s", group.group_uid)
                     continue
-                self._reported.pop((source_id, group.group_uid), None)
+                self.drive.alerts.confirmed(f"group:{source_id}:{group.group_uid}")
                 logger.info("上传完成: %s（已核对 %s 个文件）", group.remote_dir, len(files))
                 if self._cfg.rclone_delete_local_after_upload:
                     await self._remove_uploaded_files(group, files)
@@ -1699,15 +1688,17 @@ class DownloaderRuntime:
         await self._uploader.stop()
 
     async def upload_source(self, source_id: int, local_dir: Path, remote_dir: str) -> None:
+        task = f"manual:{source_id}"
         try:
             await self._uploader.drive.copy(local_dir, remote_dir)
         except Exception as exc:
-            reason = str(exc) if isinstance(exc, UploadError) else f"上传异常（{type(exc).__name__}）"
+            error = upload_error(exc)
             logger.exception("手动上传失败：来源=%s", source_id)
-            await self._uploader.drive.notifier.send(
-                format_manual_upload_failure(source_id, reason), parse_mode="HTML",
+            self._uploader.drive.alerts.failed(
+                error, format_manual_upload_failure(source_id, str(error)), task,
             )
-            raise UploadError(reason) from exc
+            raise UploadError(str(error)) from exc
+        self._uploader.drive.alerts.confirmed(task)
 
     async def _retry_uploads(self) -> None:
         while True:
@@ -1764,11 +1755,11 @@ class DownloaderRuntime:
             # 本地缺失时，按原来源、话题和相册 ID 找回文件，沿用记录里的远端路径。
             source = self._db.get_download_source(source_id)
             if not source:
-                raise UploadError("找不到原下载来源")
+                raise UploadPathError("找不到原下载来源")
             messages = await self._fetch_group_messages(source, last, expected_uid=group.group_uid)
             recovered_ids = tuple(int(m.id) for m in messages)
             if not set(ids).issubset(recovered_ids):
-                raise UploadError("原消息缺失或已被删除，无法确认相册完整性")
+                raise UploadPathError("原消息缺失或已被删除，无法确认相册完整性")
             if self._uploader.is_busy(source_id, group.group_uid):
                 return False
             if self._db.get_download_group(source_id, group.group_uid) != record:
@@ -1782,12 +1773,17 @@ class DownloaderRuntime:
                 prepared=prepared,
             )
             if not ok or future is None:
-                raise UploadError("缺失的本地文件未能从 Telegram 补齐")
+                raise UploadPathError("缺失的本地文件未能从 Telegram 补齐")
             return await future
         except Exception as exc:
-            reason = str(exc) if isinstance(exc, UploadError) else f"补传异常（{type(exc).__name__}）"
+            # 补取原消息期间，同一组可能已经由实时监听上传并清理。
+            current = self._db.get_download_group(source_id, group.group_uid)
+            if not current or current["status"] == "uploaded":
+                return False
+            error = upload_error(exc, "补传")
+            reason = str(error)
             logger.exception("无法恢复上传：来源=%s，消息=%s", source_id, last)
-            if self._db.get_download_group(source_id, group.group_uid) == record and record["error_message"] != reason:
+            if current == record and record["error_message"] != reason:
                 if record["status"] == "failed":
                     self._db.mark_download_group_failed(source_id, group.group_uid, reason)
                 else:
@@ -1795,7 +1791,7 @@ class DownloaderRuntime:
                         source_id, group.group_uid, uploaded=False, remote_dir=record["remote_dir"],
                         local_deleted=False, error_message=reason,
                     )
-            await self._uploader.report_failure(source_id, group, reason)
+            self._uploader.report_failure(source_id, group, error)
             return False
 
     def is_cloning(self, source_id: int) -> bool:
@@ -1979,7 +1975,7 @@ class DownloaderRuntime:
         entity = await self._client.get_entity(int(source["chat_id"]))
         seed = await self._client.get_messages(entity, ids=int(message_id))
         if not seed:
-            raise UploadError("未获取到该消息（可能无权限或消息不存在）")
+            raise UploadPathError("未获取到该消息（可能无权限或消息不存在）")
 
         topic_root = int(source.get("topic_id") or source.get("topic_root_message_id") or 0)
         if source["source_type"] == "forum_topic" and topic_root:
