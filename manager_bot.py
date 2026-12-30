@@ -38,6 +38,8 @@ except ImportError:
 from telethon import TelegramClient, events, functions, Button
 from telethon.errors import SessionPasswordNeededError
 from telethon.errors.rpcerrorlist import MessageNotModifiedError, ReplyMarkupInvalidError
+from telethon.extensions import html as telethon_html
+from telethon.tl.types import MessageEntityBlockquote
 
 try:
     import qrcode
@@ -45,8 +47,26 @@ except Exception:
     qrcode = None
 
 from database import Database
-from bot import DownloaderRuntime, RcloneDrive, load_config as load_downloader_config, sanitize_path_component, setup_logging
+from bot import (
+    DownloaderRuntime,
+    RcloneDrive,
+    load_config as load_downloader_config,
+    resolve_rclone_executable,
+    sanitize_path_component,
+    setup_logging,
+)
 from upload import UploadError, parse_admin_ids
+from status_report import (
+    DAILY_DRIVE_LOCK_WAIT,
+    DRIVE_LOCK_WAIT,
+    collect_report_data,
+    next_report_time,
+    parse_report_time,
+    query_drive_space,
+    render_daily_article,
+    render_status_article,
+    resolve_timezone,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -759,6 +779,14 @@ async def main_async() -> None:
     topic_page_size = max(5, min(20, topic_page_size))
     source_page_size = int(_env_int("BOT_SOURCE_PAGE_SIZE", 8) or 8)
     source_page_size = max(3, min(12, source_page_size))
+    daily_report_enabled = _env_bool("DAILY_REPORT_ENABLED", True)
+    daily_report_time = _env_str("DAILY_REPORT_TIME", "09:00") or "09:00"
+    daily_report_timezone = _env_str("DAILY_REPORT_TIMEZONE", "Asia/Shanghai") or "Asia/Shanghai"
+    try:
+        daily_report_hour, daily_report_minute = parse_report_time(daily_report_time)
+        daily_report_tz = resolve_timezone(daily_report_timezone)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     source_list_page_by_user: Dict[int, int] = {}
     user_state_lock = asyncio.Lock()
     qr_states: Dict[int, QrLoginState] = {}
@@ -1159,89 +1187,71 @@ async def main_async() -> None:
 
         return "\n".join(lines)
 
-    def _build_status_text() -> str:
-        sources_all = db.list_download_sources(active_only=False)
-        sources_active = db.list_download_sources(active_only=True)
-        accounts = []
-        try:
-            accounts = db.list_tg_accounts()
-        except Exception:
-            accounts = []
-        forum_groups = []
-        try:
-            forum_groups = db.list_forum_groups()
-        except Exception:
-            forum_groups = []
+    async def _collect_drive_space(lock_wait: float = DRIVE_LOCK_WAIT):
+        return await query_drive_space(
+            resolve_rclone_executable(),
+            downloader_cfg.rclone_remote or "",
+            enabled=bool(downloader_cfg.rclone_enabled),
+            lock=getattr(drive, "_lock", None),
+            lock_wait=lock_wait,
+        )
 
-        cloning_lines: List[str] = []
-        total_downloaded = 0
-        total_failed = 0
-        pending_uploads = 0
-        upload_failures = 0
-        for s in sources_all:
-            sid = int(s["id"])
-            counts = db.count_download_groups_by_status(sid)
-            total_downloaded += int(counts.get("downloaded", 0)) + int(counts.get("uploaded", 0))
-            total_failed += int(counts.get("failed", 0))
-            pending_uploads += counts["pending_uploads"]
-            upload_failures += counts["upload_failed"]
-            if runtime.is_cloning(sid):
-                prog = None
-                try:
-                    prog = runtime.get_clone_progress(sid)
-                except Exception:
-                    prog = None
-                title = str(s.get("display_title") or f"source_{sid}")
-                if prog:
-                    cur = int(prog.get("current_message_id") or 0)
-                    latest = int(prog.get("latest_message_id") or 0)
-                    groups_done = int(prog.get("groups_done") or 0)
-                    if latest > 0 and cur > 0:
-                        cloning_lines.append(f"- {title}: {cur}/{latest}（组 {groups_done}）")
-                    elif cur > 0:
-                        cloning_lines.append(f"- {title}: 到 {cur}（组 {groups_done}）")
-                    else:
-                        cloning_lines.append(f"- {title}: 克隆中…")
+    def _collect_status_data(now: datetime):
+        return collect_report_data(
+            db,
+            downloader_cfg,
+            runtime,
+            current_account=_current_account_name(),
+            logged_in=bool(user_ready),
+            bulk_resume=bulk_resume_state,
+            now=now,
+        )
+
+    async def _reply_html_article(event, html_text: str, *, buttons: Optional[List[List[Button]]] = None) -> None:
+        # Telethon 1.42 内置 HTML 解析器会忽略 <blockquote expandable> 的折叠属性，这里补设 collapsed=True。
+        plain_text, entities = telethon_html.parse(html_text)
+        for entity in entities:
+            if isinstance(entity, MessageEntityBlockquote):
+                entity.collapsed = True
+        await event.reply(plain_text, buttons=buttons, formatting_entities=entities)
+
+    async def _build_status_text() -> str:
+        space = await _collect_drive_space()
+        return render_status_article(_collect_status_data(datetime.now(daily_report_tz)), space)
+
+    async def _build_daily_report_text() -> str:
+        space = await _collect_drive_space(lock_wait=DAILY_DRIVE_LOCK_WAIT)
+        return render_daily_article(_collect_status_data(datetime.now(daily_report_tz)), space)
+
+    async def _daily_report_loop() -> None:
+        notifier = drive.notifier
+        if not notifier.configured:
+            logger.warning("每日数据文章已启用，但未配置通知目标（NOTIFY_CHAT_ID / ADMIN_USER_IDS），跳过定时推送")
+            return
+        logger.info(
+            "每日数据文章已启用：每天 %02d:%02d（%s）推送",
+            daily_report_hour,
+            daily_report_minute,
+            daily_report_timezone,
+        )
+        while True:
+            now = datetime.now(daily_report_tz)
+            target = next_report_time(now, daily_report_tz, daily_report_hour, daily_report_minute)
+            await asyncio.sleep(max(1.0, (target - now).total_seconds()))
+            try:
+                text = await _build_daily_report_text()
+                if await notifier.send(text, parse_mode="HTML"):
+                    logger.info("每日数据文章已推送：%s", target.strftime("%Y-%m-%d %H:%M"))
                 else:
-                    cloning_lines.append(f"- {title}: 克隆中…")
+                    logger.warning("每日数据文章发送失败，将在明天同一时间再次推送")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("生成或推送每日数据文章失败，将在明天同一时间重试")
 
-        upload_q = None
-        try:
-            upload_q = int(getattr(getattr(runtime, "_uploader", None), "_queue", None).qsize())  # type: ignore[attr-defined]
-        except Exception:
-            upload_q = None
-
-        lines: List[str] = [
-            "📈 状态",
-            f"- 当前账号：{_current_account_name()}",
-            f"- 账号状态：{'已登录' if user_ready else '未登录'}",
-            f"- 已保存账号：{len(accounts)}",
-            f"- 来源：{len(sources_all)}（启用 {len(sources_active)}）",
-            f"- 超级群组记录：{len(forum_groups)}",
-            f"- 已下载记录：{total_downloaded} 组，下载失败：{total_failed} 组",
-        ]
-        if downloader_cfg.rclone_enabled:
-            lines.append(f"- 尚未确认上传：{pending_uploads} 组（其中上传失败 {upload_failures} 组）")
-        if upload_q is not None:
-            lines.append(f"- 待上传队列：{upload_q}")
-        if bool(bulk_resume_state.get("running")):
-            lines.append(
-                "- 批量补齐：进行中 "
-                f"({int(bulk_resume_state.get('done') or 0)}/{int(bulk_resume_state.get('total') or 0)})"
-            )
-            current_title = str(bulk_resume_state.get("current_title") or "").strip()
-            if current_title:
-                lines.append(f"- 当前处理：{current_title}")
-        if cloning_lines:
-            lines.append("")
-            lines.append("📦 正在克隆：")
-            lines.extend(cloning_lines[:10])
-            if len(cloning_lines) > 10:
-                lines.append(f"... 还有 {len(cloning_lines) - 10} 个")
-        else:
-            lines.append("- 当前无克隆任务")
-
-        return "\n".join(lines)
+    daily_report_task: Optional[asyncio.Task] = None
+    if daily_report_enabled:
+        daily_report_task = asyncio.create_task(_daily_report_loop())
 
     def _build_account_menu_text(extra: Optional[str] = None) -> str:
         accounts = db.list_tg_accounts()
@@ -1611,7 +1621,7 @@ async def main_async() -> None:
         if not is_admin(event.sender_id):
             await deny(event)
             return
-        await event.reply(_build_status_text(), buttons=_reply_menu_keyboard())
+        await _reply_html_article(event, await _build_status_text(), buttons=_reply_menu_keyboard())
 
     @bot_client.on(events.NewMessage(pattern=r"^/login\b"))
     async def on_login(event):
@@ -2369,7 +2379,7 @@ async def main_async() -> None:
             return
         if text == "状态":
             pending.pop(user_id, None)
-            await event.reply(_build_status_text(), buttons=_reply_menu_keyboard())
+            await _reply_html_article(event, await _build_status_text(), buttons=_reply_menu_keyboard())
             return
         if text in {"账号管理", "账号登录"}:
             pending.pop(user_id, None)
@@ -2746,6 +2756,8 @@ async def main_async() -> None:
         tasks = [watchdog_task, drive_watchdog, *upload_tasks.values()]
         if bulk_resume_task:
             tasks.append(bulk_resume_task)
+        if daily_report_task:
+            tasks.append(daily_report_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
