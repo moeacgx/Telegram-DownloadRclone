@@ -7,6 +7,7 @@
 - download_sources：下载来源（频道 / 超级群 Forum 话题）
 - download_counters：同一来源同一日期的序号（001/002/...）
 - download_groups：媒体组下载/上传状态（去重、进度、失败原因）
+- download_history：下载/上传历史快照（按时间窗口统计日报数据）
 - tg_accounts：Telegram 账号信息与单活跃状态
 """
 
@@ -25,7 +26,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-_CLONE_SCHEMA = 0x54474331
+_CLONE_SCHEMA = 0x54474332
 _SIDECARS = ("-wal", "-shm", "-journal")
 
 
@@ -263,6 +264,28 @@ class Database:
 
         cursor.execute(
             """
+            CREATE TABLE IF NOT EXISTS download_history (
+                source_id INTEGER NOT NULL,
+                group_uid TEXT NOT NULL,
+                downloaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                uploaded_at TIMESTAMP,
+                PRIMARY KEY (source_id, group_uid),
+                FOREIGN KEY (source_id) REFERENCES download_sources(id) ON DELETE CASCADE
+            )
+            """
+        )
+        # 清理 download_groups 前保留历史下载/上传时间，旧库升级时把仍在的记录补进历史表。
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO download_history (source_id, group_uid, downloaded_at, uploaded_at)
+            SELECT source_id, group_uid, downloaded_at, uploaded_at
+            FROM download_groups
+            WHERE status != 'failed'
+            """
+        )
+
+        cursor.execute(
+            """
             CREATE TABLE IF NOT EXISTS clone_pending (
                 source_id INTEGER NOT NULL REFERENCES download_sources(id) ON DELETE CASCADE,
                 message_id INTEGER NOT NULL,
@@ -318,6 +341,8 @@ class Database:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_download_sources_active ON download_sources(is_active)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_download_groups_source_id ON download_groups(source_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_download_groups_status ON download_groups(status)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_download_history_downloaded_at ON download_history(downloaded_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_download_history_uploaded_at ON download_history(uploaded_at)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tg_accounts_active ON tg_accounts(is_active)")
 
         # 兜底：将历史 download_sources.topic_root_message_id 的 NULL 归一化为 0
@@ -1025,6 +1050,17 @@ class Database:
                 str(error_message) if error_message is not None else None,
             ),
         )
+        if str(status) == "downloaded":
+            cursor.execute(
+                """
+                INSERT INTO download_history (source_id, group_uid, downloaded_at, uploaded_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP, NULL)
+                ON CONFLICT(source_id, group_uid) DO UPDATE SET
+                    downloaded_at=CURRENT_TIMESTAMP,
+                    uploaded_at=NULL
+                """,
+                (int(source_id), str(group_uid)),
+            )
         self.conn.commit()
         return cursor.rowcount > 0
 
@@ -1060,6 +1096,15 @@ class Database:
                 """,
                 (str(remote_dir), 1 if local_deleted else 0, int(source_id), str(group_uid)),
             )
+            if cursor.rowcount > 0:
+                cursor.execute(
+                    """
+                    INSERT INTO download_history (source_id, group_uid, uploaded_at)
+                    VALUES (?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(source_id, group_uid) DO UPDATE SET uploaded_at=CURRENT_TIMESTAMP
+                    """,
+                    (int(source_id), str(group_uid)),
+                )
         else:
             cursor.execute(
                 """
@@ -1104,6 +1149,54 @@ class Database:
         counts["pending_uploads"] = sum(int(row["pending"] or 0) for row in rows)
         counts["upload_failed"] = sum(int(row["upload_failed"] or 0) for row in rows)
         return counts
+
+    def count_download_activity_since(self, cutoff_utc: str) -> dict:
+        """按 UTC 时间窗口统计下载/上传媒体组数与活跃来源数。"""
+        row = self.conn.execute(
+            """
+            SELECT
+                COUNT(DISTINCT CASE WHEN downloaded_at >= ? THEN source_id END),
+                COALESCE(SUM(CASE WHEN downloaded_at >= ? THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN uploaded_at IS NOT NULL AND uploaded_at >= ? THEN 1 ELSE 0 END), 0)
+            FROM download_history
+            """,
+            (str(cutoff_utc), str(cutoff_utc), str(cutoff_utc)),
+        ).fetchone()
+        return {
+            "active_sources": int(row[0] or 0),
+            "downloaded": int(row[1] or 0),
+            "uploaded": int(row[2] or 0),
+        }
+
+    def count_uploaded_history(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(1) FROM download_history WHERE uploaded_at IS NOT NULL"
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def list_recent_active_sources(self, cutoff_utc: str, limit: int = 15) -> list:
+        """返回时间窗口内最近活跃的来源及下载组数，按最近下载时间倒序。"""
+        rows = self.conn.execute(
+            """
+            SELECT s.id AS source_id, s.display_title AS display_title,
+                   COUNT(1) AS groups, MAX(h.downloaded_at) AS latest_at
+            FROM download_history h
+            JOIN download_sources s ON s.id = h.source_id
+            WHERE h.downloaded_at >= ?
+            GROUP BY s.id, s.display_title
+            ORDER BY latest_at DESC, groups DESC
+            LIMIT ?
+            """,
+            (str(cutoff_utc), int(limit)),
+        ).fetchall()
+        return [
+            {
+                "source_id": int(row["source_id"]),
+                "title": str(row["display_title"] or f"来源 {row['source_id']}"),
+                "groups": int(row["groups"] or 0),
+            }
+            for row in rows
+        ]
 
     def get_download_group(self, source_id: int, group_uid: str) -> Optional[dict]:
         cursor = self.conn.cursor()

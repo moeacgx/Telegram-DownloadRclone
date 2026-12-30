@@ -347,7 +347,7 @@ class UploadAlerts:
         self._save()
 
 
-def _rclone_error(output: str, code: int, operation: str) -> UploadError:
+def rclone_error(output: str, code: int, operation: str) -> UploadError:
     if "file_space_not_enough" in output:
         return StorageFullError("PikPak 返回空间不足（file_space_not_enough），请核对当前账号和可用空间")
     if "storage_quota_exceeded" in output or "storage quota exceeded" in output:
@@ -397,7 +397,7 @@ async def _run_rclone(args: list[str], label: str, manifest: Optional[bytes] = N
     if log and args[1] != "lsf":
         logger.info("%s", log)
     if proc.returncode:
-        raise _rclone_error(log.lower(), proc.returncode, label)
+        raise rclone_error(log.lower(), proc.returncode, label)
     return output or b""
 
 

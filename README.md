@@ -220,3 +220,24 @@ RCLONE_RETRY_INTERVAL_SECONDS=1800
 自动上传使用 `rclone copy` 和 `rclone check --one-way` 逐组核对，单条媒体仅处理对应消息的文件。失败后保留本地文件和待补传记录。启动时扫描历史积压，每轮结束后默认等待 1800 秒，设为 `0` 可关闭自动补传。缺失的文件会尝试从原话题或频道重新下载。机器人 `/status` 显示待确认上传的组数。
 
 `RCLONE_DELETE_LOCAL_AFTER_UPLOAD=true` 只清理校验通过的文件。`RCLONE_CLEANUP_DB_AFTER_UPLOAD=true` 会清理成功记录。首次核对历史积压时可将两项都设为 `false` 来保留文件和记录。可以用 `RCLONE_EXTRA_ARGS` 配置限速，例如 `--bwlimit 8M`。
+
+## 状态与每日数据文章
+
+管理 Bot 的 `/status`（以及菜单里的“状态”）改为文章式 HTML 排版，并新增每天定时推送一次的每日数据文章。两者共用同一套统计与排版（`status_report.py`）：
+
+- 按 24 小时、3 天、7 天统计活跃更新的来源数和下载/上传的媒体组数，并列出近 7 天活跃来源、常驻状态（已下载记录、下载失败、待确认上传、上传失败、待上传队列）。
+- 汇总当前账号、已保存账号、来源与启用数量、超级群组记录、批量补齐和克隆任务进度。
+- 启用 rclone 时执行 `rclone about <RCLONE_REMOTE> --json` 显示已用、剩余、总容量和使用率；未启用、查询失败或超时只显示降级提示，不会导致文章或 `/status` 失败。
+- 上传成功后即使已被 `RCLONE_CLEANUP_DB_AFTER_UPLOAD` 清理，下载/上传时间仍保留在 `download_history` 表中，时间窗口统计不会因此丢失；旧数据库升级时会自动补录现有记录。
+
+每日数据文章由管理 Bot 每天定时推送一次，沿用 `NOTIFY_CHAT_ID` / `NOTIFY_TOPIC_ID`；未配置群时回退私信 `ADMIN_USER_IDS`。在 `.env` 中配置：
+
+```dotenv
+DAILY_REPORT_ENABLED=true
+DAILY_REPORT_TIME=09:00
+DAILY_REPORT_TIMEZONE=Asia/Shanghai
+```
+
+- `DAILY_REPORT_ENABLED`：启用每日推送，默认 `true`，设为 `false` 可关闭。
+- `DAILY_REPORT_TIME`：每天推送时间（24 小时制 `HH:MM`，默认 `09:00`）。
+- `DAILY_REPORT_TIMEZONE`：推送时间的时区，默认 `Asia/Shanghai`，也可用 `UTC` 等 IANA 时区名。
